@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+- `@baseworks/pay` takes `@baseworks/mcp` 0.3.0: every `pay_*` MCP tool refuses an unknown argument, top-level and nested,
+  with a "did you mean" message, where it used to drop it. No API or tool change otherwise; the service code is unchanged.
+
 ## 1.1.0 — pay-service and @baseworks/pay (clave #188)
 
 Additive: no caller changes, no event history rewritten, old events fold as before.

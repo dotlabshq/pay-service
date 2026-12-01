@@ -8,7 +8,7 @@ import { payTools } from '../mcp.js'
 
 const calls: Array<[string, ...unknown[]]> = []
 const fake = {
-  list: async (o: unknown) => { calls.push(['list', o]); return [{ id: 'p1', amount_cents: 500 }] },
+  listPage: async (o: unknown) => { calls.push(['listPage', o]); return { payments: [{ id: 'p1', amount_cents: 500 }], next_offset: null } },
   get: async (ref: string) => { calls.push(['get', ref]); if (ref === 'gone') throw new PayError(404, 'not_found', 'Payment not found'); return { id: 'p2', short_id: ref } },
   charge: async (a: unknown) => { calls.push(['charge', a]); return { id: 'p3', ...(a as object) } },
 }
@@ -65,13 +65,13 @@ describe('through a real MCP client', () => {
     expect((t.find((x) => x.name === 'pay_charge')!.inputSchema as { required?: string[] }).required!.sort()).toEqual(['amount_cents', 'currency', 'customer_id', 'idempotency_key'])
   })
 
-  it('list: filters pass through, and an empty call lists everything', async () => {
+  it('list: filters pass through, and an empty call is the first page', async () => {
     const c = await session()
-    expect(out(await c.callTool({ name: 'pay_list', arguments: { status: 'failed', customer_id: 'c-1' } }))).toEqual({ payments: [{ id: 'p1', amount_cents: 500 }] })
-    expect(calls).toEqual([['list', { status: 'failed', customer_id: 'c-1' }]])
+    expect(out(await c.callTool({ name: 'pay_list', arguments: { status: 'failed', customer_id: 'c-1' } }))).toEqual({ payments: [{ id: 'p1', amount_cents: 500 }], next: null })
+    expect(calls).toEqual([['listPage', { limit: 100, offset: 0, status: 'failed', customer_id: 'c-1' }]])
     calls.length = 0
     await c.callTool({ name: 'pay_list', arguments: {} })
-    expect(calls).toEqual([['list', {}]])
+    expect(calls).toEqual([['listPage', { limit: 100, offset: 0 }]])
   })
 
   it('get: by ref; a missing payment is an error the model can read', async () => {
@@ -105,5 +105,60 @@ describe('through a real MCP client', () => {
     const names = (await client.listTools()).tools.map((x) => x.name)
     expect(names).toContain('pay_list')
     expect(names).not.toContain('pay_charge')
+  })
+})
+
+const refused = async (c: Client, name: string, args: Record<string, unknown>) => {
+  const r = await c.callTool({ name, arguments: args }).catch((e) => e)
+  return r instanceof Error || !!(r as { isError?: boolean }).isError
+}
+
+describe.each([
+  ['pay_list', 'listPage', 'payments', { status: 'failed' }],
+] as const)('%s is paged (%s)', (tool, method, key, filters) => {
+  const rows = Array.from({ length: 7 }, (_, i) => ({ id: `r${i}` }))
+  /** The service's paging over `rows`; the query is the last argument. */
+  const paged = { ...fake, [method]: async (...args: unknown[]) => {
+    const q = args[args.length - 1] as { limit: number; offset?: number }
+    calls.push([method, q])
+    const from = q.offset ?? 0
+    return { [key]: rows.slice(from, from + q.limit), next_offset: from + q.limit < rows.length ? from + q.limit : null }
+  } }
+  const open = () => session({ clients: () => ({ pay: paged }) } as never)
+  const sent = () => calls.map((x) => x[1] as { limit: number; offset?: number })
+
+  it('asks for the first page of 100 by default', async () => {
+    const c = await open()
+    const page = out(await c.callTool({ name: tool, arguments: filters }))
+    expect(page[key].map((r: { id: string }) => r.id)).toEqual(rows.map((r) => r.id))
+    expect(page.next).toBeNull()
+    expect(sent()).toHaveLength(1)
+    expect(sent()[0]!.limit).toBe(100)
+    expect(sent()[0]!.offset ?? 0).toBe(0)
+  })
+  it('walks to the end with `next` as the cursor', async () => {
+    const c = await open()
+    const seen: string[] = []
+    let cursor: string | null = null
+    do {
+      const page: Record<string, unknown> = out(await c.callTool({ name: tool, arguments: { ...filters, limit: 3, ...(cursor ? { cursor } : {}) } }))
+      seen.push(...(page[key] as Array<{ id: string }>).map((r) => r.id))
+      cursor = page['next'] as string | null
+    } while (cursor)
+    expect(seen).toEqual(rows.map((r) => r.id))
+    expect(sent().map((q) => q.offset ?? 0)).toEqual([0, 3, 6])
+  })
+  it('takes 500, refuses 501 and a cursor it did not give', async () => {
+    const c = await open()
+    await c.callTool({ name: tool, arguments: { ...filters, limit: 500 } })
+    expect(sent()[0]!.limit).toBe(500)
+    calls.length = 0
+    expect(await refused(c, tool, { ...filters, limit: 501 })).toBeTruthy()
+    expect(out(await c.callTool({ name: tool, arguments: { ...filters, cursor: '100' } }))).toMatchObject({ error: 'invalid_cursor', status: 400 })
+    expect(calls).toEqual([])
+  })
+  it('says how to page', () => {
+    const d = payTools().find((t) => t.name === tool)!.description
+    for (const w of ['default 100', 'max 500', 'cursor: next']) expect(d, w).toContain(w)
   })
 })

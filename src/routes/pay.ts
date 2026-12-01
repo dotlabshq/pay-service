@@ -1,3 +1,4 @@
+import { pageOf } from '../lib/paging.js'
 import { Hono, type Context } from 'hono'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
@@ -95,7 +96,10 @@ export function payRouter(store: Store, orgBaseUrl: string, customersBaseUrl: st
   app.get('/payments', permit(org, 'payment.read'), async (c) => {
     const status = c.req.query('status'); const customer = c.req.query('customer_id') ?? c.req.query('customer')
     const invoice = c.req.query('invoice_id')
-    return c.json({ payments: await store.listPayments(orgOf(c), { ...(status ? { status } : {}), ...(customer ? { customer_id: customer } : {}), ...(invoice ? { invoice_id: invoice } : {}) }) })
+    const limit = Math.max(Math.min(parseInt(c.req.query('limit') ?? '1000', 10) || 1000, 1000), 1)
+    const offset = Math.max(parseInt(c.req.query('offset') ?? '0', 10) || 0, 0)
+    const page = pageOf(await store.listPayments(orgOf(c), { limit: limit + 1, offset, ...(status ? { status } : {}), ...(customer ? { customer_id: customer } : {}), ...(invoice ? { invoice_id: invoice } : {}) }), limit, offset)
+    return c.json({ payments: page.rows, next_offset: page.next_offset })
   })
   app.get('/payments/:ref', permit(org, 'payment.read'), async (c) => {
     const payment = await store.getPayment(orgOf(c), c.req.param('ref'))

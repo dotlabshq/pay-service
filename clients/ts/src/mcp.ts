@@ -13,11 +13,14 @@
  * `simulate_failure` test hook.
  */
 import { z } from 'zod'
-import { defineTool, type McpTool } from '@baseworks/mcp'
+import { defineTool, encodeCursor, pageArgs, withPaging, type McpTool } from '@baseworks/mcp'
 import type { PayClient } from './client.js'
 
 /** What `ctx.clients` must hold for these tools. */
 export interface PayMcpClients { pay: PayClient }
+
+const PAGED = 'Paged: at most `limit` (default 100, max 500); when `next` is not null there is more: call again with the same filters and `cursor: next`.'
+const nextOf = (next_offset: number | null | undefined) => (next_offset == null ? null : encodeCursor(next_offset))
 
 export function payTools(): McpTool<PayMcpClients>[] {
   return [
@@ -27,16 +30,17 @@ export function payTools(): McpTool<PayMcpClients>[] {
       description:
         'Lists the payments the organization has recorded (money collected from customers), newest first, with their amount, currency, status (`succeeded` or `failed`), provider and the customer they came from. ' +
         'Narrow with `status` or `customer_id` (a customer\'s id, short id or external id as the customer directory knows it). Amounts are integer cents: 5000 is 50.00. ' +
-        'Returns `{ payments }`, up to 1000, without paging. Use pay_get when you know the one you want. Read only.',
-      input: z.object({
+        `Returns \`{ payments, next }\`. ${PAGED} Use pay_get when you know the one you want. Read only.`,
+      input: z.object(withPaging(z, {
         status: z.enum(['succeeded', 'failed']).optional().describe('Only payments with this outcome.'),
         customer_id: z.string().min(1).optional().describe('Only payments from this customer.'),
-      }),
+      })),
       access: 'read',
       permission: 'payment.read',
-      run: async (ctx: { clients: PayMcpClients }, a: { status?: string; customer_id?: string }) => ({
-        payments: await ctx.clients.pay.list({ ...(a.status ? { status: a.status } : {}), ...(a.customer_id ? { customer_id: a.customer_id } : {}) }),
-      }),
+      run: async (ctx: { clients: PayMcpClients }, a: { status?: string; customer_id?: string; limit?: number; cursor?: string }) => {
+        const res = await ctx.clients.pay.listPage({ ...pageArgs(a), ...(a.status ? { status: a.status } : {}), ...(a.customer_id ? { customer_id: a.customer_id } : {}) })
+        return { payments: res.payments, next: nextOf(res.next_offset) }
+      },
     }),
 
     defineTool({

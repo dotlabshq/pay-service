@@ -82,6 +82,8 @@ paths:
         - { name: customer_id, in: query, schema: { type: string }, description: Only this customer's payments. `customer` is the same, as it used to be. }
         - { name: customer, in: query, schema: { type: string }, deprecated: true }
         - { name: invoice_id, in: query, schema: { type: string }, description: Only the payments linked to this invoice. }
+        - { name: limit, in: query, schema: { type: integer, default: 1000, maximum: 1000 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0, minimum: 0 }, description: Where the page starts; the previous page's `next_offset`. }
       responses:
         "200":
           description: Charges, newest first
@@ -90,6 +92,7 @@ paths:
               schema:
                 type: object
                 properties:
+                  next_offset: { type: [integer, "null"], description: "Where the next page starts (pass as `offset`); null on the last page." }
                   payments:
                     type: array
                     items: { $ref: "#/components/schemas/Payment" }

@@ -204,7 +204,7 @@ describe('1. boot: a member is refused until pay has registered its actions, and
     expect((await rawFor('org').readAll({ limit: 10_000 })).some((e) => e.type === 'AppRegistered' && e.actor === 'service:pay')).toBe(true)
     const after = await pay('GET', '/payments', { token: P.bob.session, org: 'acme' })
     expect(after.status).toBe(200)
-    expect(after.body).toEqual({ payments: [] })
+    expect(after.body).toEqual({ payments: [], next_offset: null })
 
     // a customer to charge, made through customers-service by a person
     const made = await cust('POST', '/customers', { token: P.ada.session, org: 'acme', body: { name: 'Acme Ltd' } })
@@ -237,7 +237,7 @@ describe('2. a person\'s session charges; another organization sees none of it',
 
     // eve is in the other organization: not a member of acme, and sees none of its payments in her own
     expect((await pay('GET', '/payments', { token: P.eve.session, org: 'acme' })).status).toBe(403)
-    expect((await pay('GET', '/payments', { token: P.eve.session, org: 'globex' })).body).toEqual({ payments: [] })
+    expect((await pay('GET', '/payments', { token: P.eve.session, org: 'globex' })).body).toEqual({ payments: [], next_offset: null })
     // carol is a viewer: reads, and cannot charge
     expect((await pay('GET', '/payments', { token: P.carol.session, org: 'acme' })).body['payments']).toHaveLength(1)
     const refused = await pay('POST', '/payments', { token: P.carol.session, org: 'acme', body: charge('e2e-viewer') })

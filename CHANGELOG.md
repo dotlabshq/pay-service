@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.2
+
+**Deploy the service before a server picks up this client:** against an older service `pay_list` gets up to 1000 payments at once and says `next: null`.
+
+- `GET /payments` takes `limit` (default and max 1000) and `offset`, and answers `next_offset`. Payments created in the
+  same millisecond now order by `id`.
+- Client: `listPage()`; `list()` takes `limit` / `offset`.
+- **MCP:** `pay_list` is paged: `limit` default 100, max 500, `cursor` in, `next` out (was everything up to 1000).
+
 ## 1.1.1
 
 - `@baseworks/pay` takes `@baseworks/mcp` 0.3.0: every `pay_*` MCP tool refuses an unknown argument, top-level and nested,

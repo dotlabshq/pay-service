@@ -98,14 +98,21 @@ export class PayClient {
   async charge(input: ChargeInput): Promise<Payment> {
     return withAliases((await this.api<{ payment: PaymentFields }>('POST', '/payments', chargeBody(input))).payment)
   }
-  async list(opts: { status?: string; invoice_id?: string; customer_id?: string; /** @deprecated Read `customer_id`. */ customerId?: string } = {}): Promise<Payment[]> {
+  async list(opts: { status?: string; invoice_id?: string; customer_id?: string; /** @deprecated Read `customer_id`. */ customerId?: string; limit?: number; offset?: number } = {}): Promise<Payment[]> {
+    return (await this.listPage(opts)).payments
+  }
+  /** One page (default and at most 1000) and `next_offset` (null on the last page): pass it back as `offset`. */
+  async listPage(opts: { status?: string; invoice_id?: string; customer_id?: string; /** @deprecated Read `customer_id`. */ customerId?: string; limit?: number; offset?: number } = {}): Promise<{ payments: Payment[]; next_offset?: number | null }> {
     const q = new URLSearchParams()
     if (opts.status) q.set('status', opts.status)
     if (opts.invoice_id) q.set('invoice_id', opts.invoice_id)
     const customer = opts.customer_id ?? opts.customerId // deprecated spelling
     if (customer) q.set('customer', customer)
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit))
+    if (opts.offset !== undefined) q.set('offset', String(opts.offset))
     const qs = q.toString()
-    return (await this.api<{ payments: PaymentFields[] }>('GET', `/payments${qs ? `?${qs}` : ''}`)).payments.map(withAliases)
+    const { payments, next_offset } = await this.api<{ payments: PaymentFields[]; next_offset?: number | null }>('GET', `/payments${qs ? `?${qs}` : ''}`)
+    return { payments: payments.map(withAliases), next_offset }
   }
   async get(ref: string): Promise<Payment> {
     return withAliases((await this.api<{ payment: PaymentFields }>('GET', `/payments/${encodeURIComponent(ref)}`)).payment)

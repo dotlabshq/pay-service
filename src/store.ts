@@ -89,13 +89,13 @@ export function createStore(fb: FoldBase) {
   async function getPayment(orgId: string, ref: string): Promise<PaymentFields | null> {
     const r = await paymentRowByRef(orgId, ref); return r ? toPayment(r) : null
   }
-  async function listPayments(orgId: string, opts: { status?: string; customer_id?: string; invoice_id?: string } = {}): Promise<PaymentFields[]> {
+  async function listPayments(orgId: string, opts: { status?: string; customer_id?: string; invoice_id?: string; limit?: number; offset?: number } = {}): Promise<PaymentFields[]> {
     const { q } = scoped(orgId)
     const where: Record<string, { eq: string }> = {}
     if (opts.status) where['status'] = { eq: opts.status }
     if (opts.customer_id) where['customer_id'] = { eq: opts.customer_id }
     if (opts.invoice_id) where['invoice_id'] = { eq: opts.invoice_id }
-    const res = await q.query<PaymentRow>('payments', { ...(Object.keys(where).length ? { where } : {}), sort: ['-created_at'], limit: 1000 })
+    const res = await q.query<PaymentRow>('payments', { ...(Object.keys(where).length ? { where } : {}), sort: ['-created_at', '-id'], limit: opts.limit ?? 1000, offset: opts.offset ?? 0 })
     return res.rows.map(toPayment)
   }
   /** Idempotent charge. A repeated idempotency_key returns the existing payment. */

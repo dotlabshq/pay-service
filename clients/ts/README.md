@@ -94,6 +94,8 @@ composeTools(payTools())   // ctx.clients.pay must be a PayClient built from the
 | `pay_get` | read | `payment.read` | one payment by id, short id or idempotency key |
 | `pay_charge` | write | `payment.charge` | record money collected (`manual`) or try a flow (`mock`) |
 
+The list tools are paged: `limit` (default 100, max 500) and `cursor` in, `next` out (null when there is nothing more).
+
 Not offered on purpose: the outcome fields of a charge (`status`, `provider_ref`,
 `failure_reason`: a service's alone) and `simulate_failure`. `@baseworks/mcp` is
 a dependency; `@modelcontextprotocol/sdk` is an optional peer.

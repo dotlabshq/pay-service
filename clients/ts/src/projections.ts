@@ -20,6 +20,8 @@ export const readPayments = defineProjection('payments', PaymentEvents, (on) => 
     failure_reason: e.failure_reason,
     idempotency_key: e.idempotency_key,
     short_id: e.short_id,
+    // events before 1.2.0 have none: NULL, which the service reads as the day the payment was recorded
+    document_date: e.document_date ?? null,
     created_at: e.at,
   })),
   // Only the link changes; every other column of the row stays.

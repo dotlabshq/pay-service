@@ -31,17 +31,26 @@ const payment = await pay.charge({
   provider: 'manual',            // 'manual' | 'mock'
   idempotency_key: 'invoice-7-attempt-1',
   invoice_id: 'inv_123',         // optional — the invoice this settles
+  document_date: '2026-12-01',   // optional — the day the money was collected (1.2.0)
 })
 // → { status: 'succeeded', provider_ref: 'manual:…', amount_cents: 5000, … }
 
 await pay.list({ status: 'succeeded' })
 await pay.list({ customer_id: 'acct-42' })
+await pay.list({ from: '2026-12-01', to: '2026-12-31' })   // by document_date, both included (1.2.0)
 await pay.get(payment.id)       // id, short_id or idempotency key; `.invoice` is the invoice it settles (1.1.0)
 await pay.list({ invoice_id: 'inv_123' })
 
 // payment recorded before its invoice was known: say which one, once (permission payment.link_invoice)
 await pay.linkInvoice(payment.id, 'inv_123')   // same invoice again: no-op; another: PayError 409 already_linked
 ```
+
+Every payment has a `document_date` (`YYYY-MM-DD`, 1.2.0). Absent on a charge it
+is today in **UTC**, which is still yesterday in Türkiye between 00:00 and 03:00:
+send the day you mean. A future day is refused. Lists are newest first by
+`(document_date, created_at, id)`. Payments recorded before 1.2.0 read as the UTC
+day of `created_at`. A service older than 1.2.0 ignores `document_date`, `from`
+and `to`: deploy it first.
 
 What a caller may do is decided by org-service: `payment.read` to list and get,
 `payment.charge` to charge. Errors throw `PayError` (`.status`, `.code`):
@@ -72,8 +81,8 @@ spelling is sent to the service as snake_case. The CLI and the GraphQL
 import { buildPayCommand } from '@baseworks/pay/cli'
 
 program.addCommand(buildPayCommand({ http, cliName: 'dtab' }))
-// dtab payments | pay   ls (--status --customer) · charge · get
-//   dtab payments charge --customer <ref> --amount 50.00 --key <id> [--provider mock] [--invoice <ref>] [--fail]
+// dtab payments | pay   ls (--status --customer --from --to) · charge · get
+//   dtab payments charge --customer <ref> --amount 50.00 --key <id> [--document-date YYYY-MM-DD] [--provider mock] [--invoice <ref>] [--fail]
 ```
 
 ## MCP tools
@@ -90,9 +99,9 @@ composeTools(payTools())   // ctx.clients.pay must be a PayClient built from the
 
 | Tool | Access | Permission | |
 |---|---|---|---|
-| `pay_list` | read | `payment.read` | payments, by `status` / `customer_id` |
+| `pay_list` | read | `payment.read` | payments, by `from` / `to` / `status` / `customer_id` |
 | `pay_get` | read | `payment.read` | one payment by id, short id or idempotency key |
-| `pay_charge` | write | `payment.charge` | record money collected (`manual`) or try a flow (`mock`) |
+| `pay_charge` | write | `payment.charge` | record money collected (`manual`, optional `document_date`) or try a flow (`mock`) |
 
 The list tools are paged: `limit` (default 100, max 500) and `cursor` in, `next` out (null when there is nothing more).
 

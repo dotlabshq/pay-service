@@ -1,5 +1,7 @@
+import type { DocumentDate } from '@baseworks/core/document-date'
 import type { Provider, PaymentStatus } from './events.js'
 export type { Provider, PaymentStatus } from './events.js'
+export type { DocumentDate } from '@baseworks/core/document-date'
 
 // ── read-model row (snake_case) ───────────────────────────────────────────────
 export interface PaymentRow {
@@ -15,6 +17,8 @@ export interface PaymentRow {
   status: PaymentStatus
   failure_reason: string
   idempotency_key: string
+  /** NULL for a payment recorded before 1.2.0. */
+  document_date: string | null
   created_at: number
 }
 
@@ -35,6 +39,12 @@ export interface PaymentFields {
   status: PaymentStatus
   failure_reason: string | null
   idempotency_key: string
+  /**
+   * The business date (1.2.0, workspace ADR 0010): the day the money was collected, `YYYY-MM-DD`. Lists are filtered
+   * and ordered by it. For a payment recorded before 1.2.0 it is the UTC day of `created_at`.
+   */
+  document_date: string
+  /** When it was recorded (epoch millis): audit, and the order inside one day. */
   created_at: number
 }
 
@@ -67,6 +77,10 @@ export interface PaymentAliases {
 export interface PaymentInvoice {
   id: string
   number: number | null
+  /** The number to show (invoice 2.0): the external one if there is one, else the internal one. Null from an older invoice-service. */
+  display_number: string | null
+  /** The invoice date (invoice 2.0), `YYYY-MM-DD`; null while a draft, and from an older invoice-service. */
+  document_date: string | null
   source: 'local' | 'stripe' | 'manual' | null
   external_refs: Array<{ system: string; id: string; number?: string; url?: string; pdf_url?: string; account_id?: string; livemode?: boolean }> | null
   total_cents: number
@@ -93,6 +107,11 @@ export interface ChargeFields {
   provider?: Provider
   /** Idempotency key — unique per org; re-charging with the same key is a no-op. */
   idempotency_key: string
+  /**
+   * The day the money was collected, `YYYY-MM-DD` (1.2.0). Absent: today in UTC. A future day is refused.
+   * A pay-service older than 1.2.0 ignores it.
+   */
+  document_date?: DocumentDate | string
   /** Test hook: force the provider to decline (records a `failed` payment). */
   simulate_failure?: boolean
   /** Record-only outcome for an EXTERNAL provider (e.g. stripe, confirmed off-band).

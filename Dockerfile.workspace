@@ -41,6 +41,9 @@ COPY projects/webhooks-service/package.json ./projects/webhooks-service/package.
 COPY projects/webhooks-service/clients/ts ./projects/webhooks-service/clients/ts
 COPY projects/customers-service/package.json ./projects/customers-service/package.json
 COPY projects/customers-service/clients/ts ./projects/customers-service/clients/ts
+# The invoice a payment settles is read through @baseworks/invoice (invoice-service's client).
+COPY projects/invoice-service/package.json ./projects/invoice-service/package.json
+COPY projects/invoice-service/clients/ts ./projects/invoice-service/clients/ts
 COPY projects/pay-service/package.json ./projects/pay-service/package.json
 COPY projects/pay-service/clients/ts ./projects/pay-service/clients/ts
 

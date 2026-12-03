@@ -36,6 +36,9 @@ export const PaymentEvents = defineAggregate('payment', {
     failure_reason: z.string(),          // '' unless status = failed
     idempotency_key: z.string().min(1),  // caller idempotency key (unique per org)
     short_id: z.string().min(1),
+    // Added in 1.2.0 (workspace ADR 0010): the business day, `YYYY-MM-DD`. Events before have none: their day is that
+    // of `at` in UTC, worked out when they are read, never written back.
+    document_date: z.string().optional(),
     at: z.number().int(),
   }),
   // Added in 1.1.0: the payment is said to settle this invoice (once; the pay record is the one source of the link).

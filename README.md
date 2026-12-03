@@ -22,6 +22,19 @@ A **payment** is a charge against a **provider**:
 
 A charge resolves synchronously to `succeeded | failed`. Money is **integer cents**.
 
+## The document date (1.2.0)
+
+Every payment has one business date, `document_date`, a calendar day `YYYY-MM-DD`
+(workspace ADR 0010). `POST /payments` takes it; absent it is today in **UTC**
+(still yesterday in Türkiye between 00:00 and 03:00, so UIs send the day), and a
+future day is refused. Lists are filtered by it (`from` / `to`, both included)
+and ordered newest first by `(document_date, created_at, id)`. `created_at` is
+audit and the order inside one day; no rule reads it
+(`src/__tests__/d6-source-scan.test.ts`). A payment recorded before 1.2.0 has no
+stored day and reads as the UTC day of its `created_at`; nothing is written back.
+
+> **No rollback below 1.2.0 once payments carry `document_date`.**
+
 Ingest is **idempotent**: the payment stream id is `sha256(payment:<idempotency_key>)`,
 so re-charging with the same key returns the existing payment — never a double charge
 (the same guarantee as usage metering, ADR-011).
@@ -47,9 +60,9 @@ All routes require `Authorization: Bearer <realm token or bwt_ API token>` +
 
 | Method | Path (under `/api`) | Permission | |
 |---|---|---|---|
-| `GET` | `/payments` | `payment.read` | list (`?status`, `?customer_id` or `?customer`, `?invoice_id`) |
+| `GET` | `/payments` | `payment.read` | list, newest `document_date` first (`?from`, `?to`, `?status`, `?customer_id` or `?customer`, `?invoice_id`, `?limit`, `?offset`) |
 | `GET` | `/payments/:ref` | `payment.read` | one payment (id / short_id / idempotency_key), with its `invoice` embedded (1.1.0) |
-| `POST` | `/payments` | `payment.charge` | charge a customer (resolves the customer, idempotent) |
+| `POST` | `/payments` | `payment.charge` | charge a customer (resolves the customer, idempotent; optional `document_date`) |
 | `PATCH` | `/payments/:ref/invoice` | `payment.link_invoice` | say which invoice a payment settles: once, idempotent, 409 `already_linked` (1.1.0) |
 | `GET` | `/.well-known/service` · `/openapi.yaml` | none | as every service |
 
@@ -92,10 +105,11 @@ again is a no-op; another one is `409 already_linked`. pay does not check that
 the invoice exists when linking.
 
 `GET /payments/:ref` shows the invoice: `invoice: null` when there is none, else
-`{ id, number, source, external_refs, total_cents, currency, payment_status }`,
-read from invoice-service (`GET /invoices/:ref`, with this request's realm token)
-every time and never stored here. `source`, `external_refs` and `payment_status`
-are null until invoice-service 1.1.0. If invoice-service cannot be read the
+`{ id, number, display_number, document_date, source, external_refs, total_cents,
+currency, payment_status }`, read from invoice-service (`GET /invoices/:ref`,
+through `@baseworks/invoice`, with this request's realm token) every time and
+never stored here. `source`, `external_refs` and `payment_status` are null from an
+invoice-service before 1.1.0, `display_number` and `document_date` before 2.0. If invoice-service cannot be read the
 payment still answers, with `invoice: { id }` and `invoice_unavailable: true`.
 The list does not embed invoices; filter it with `?invoice_id=`.
 
@@ -111,7 +125,8 @@ them and the service refuses them.
 
 The wire, the code and the stored event payloads are snake_case (workspace ADR
 0003): `customer_id`, `amount_cents`, `invoice_id`, `idempotency_key`,
-`simulate_failure`, `provider_ref`, `failure_reason`, `short_id`, `created_at`.
+`simulate_failure`, `provider_ref`, `failure_reason`, `short_id`, `document_date`,
+`created_at`.
 Answers are snake_case only. Requests are still **read in their old camelCase
 spelling** (`customerId`, `amountCents`, …) so a caller that has not moved keeps
 working; the snake_case name wins when both are sent. `GET /payments` filters by

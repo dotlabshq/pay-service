@@ -30,6 +30,11 @@ info:
     A credential limited to `read` can never charge. The bearer is a realm token
     or a `bwt_` API token, which is exchanged at auth-service.
 
+    **One business date.** Every payment has a `document_date` (`YYYY-MM-DD`,
+    workspace ADR 0010): lists are filtered and ordered by it; `created_at` is
+    audit and the order inside one day. A payment recorded before 1.2.0 reads as
+    the UTC day of its `created_at`.
+
     **snake_case.** Every field is snake_case on the wire. Requests are still
     read in the camelCase spelling this service used before 0.3.0
     (`customerId`, `amountCents`, …); answers are snake_case only.
@@ -82,11 +87,13 @@ paths:
         - { name: customer_id, in: query, schema: { type: string }, description: Only this customer's payments. `customer` is the same, as it used to be. }
         - { name: customer, in: query, schema: { type: string }, deprecated: true }
         - { name: invoice_id, in: query, schema: { type: string }, description: Only the payments linked to this invoice. }
+        - { name: from, in: query, schema: { type: string, format: date }, description: "Only payments dated this day or later (`document_date`)." }
+        - { name: to, in: query, schema: { type: string, format: date }, description: "Only payments dated this day or earlier (`document_date`)." }
         - { name: limit, in: query, schema: { type: integer, default: 1000, maximum: 1000 } }
         - { name: offset, in: query, schema: { type: integer, default: 0, minimum: 0 }, description: Where the page starts; the previous page's `next_offset`. }
       responses:
         "200":
-          description: Charges, newest first
+          description: Charges, newest first by (document_date, created_at, id)
           content:
             application/json:
               schema:
@@ -96,7 +103,7 @@ paths:
                   payments:
                     type: array
                     items: { $ref: "#/components/schemas/Payment" }
-        "400": { description: org_required — no X-Org-Id }
+        "400": { description: "org_required (no X-Org-Id), invalid_document_date, or invalid_date_range (`from` after `to`)" }
         "403": { description: Not a member of this org, or no `payment.read` }
         "502": { description: authz_unavailable — org-service could not be asked }
     post:
@@ -127,6 +134,13 @@ paths:
                 invoice_id: { type: string }
                 provider: { $ref: "#/components/schemas/Provider" }
                 idempotency_key: { type: string }
+                document_date:
+                  type: string
+                  format: date
+                  description: |
+                    The day the money was collected, `YYYY-MM-DD`. Absent: today
+                    in UTC (still yesterday in Türkiye between 00:00 and 03:00).
+                    A future day is refused. A repeated key keeps the first date.
                 simulate_failure:
                   type: boolean
                   description: Built-in providers only. Makes the charge fail, for exercising the unhappy path.
@@ -146,7 +160,7 @@ paths:
                 type: object
                 properties:
                   payment: { $ref: "#/components/schemas/Payment" }
-        "400": { description: Malformed body, or a non-positive amount }
+        "400": { description: "Malformed body, a non-positive amount, or a `document_date` that is not a day or is in the future" }
         "403":
           description: |
             No `payment.charge` permission (a read-only credential, a viewer),
@@ -233,7 +247,7 @@ components:
 
     Payment:
       type: object
-      required: [id, short_id, amount_cents, currency, status, provider]
+      required: [id, short_id, amount_cents, currency, status, provider, document_date]
       properties:
         id: { type: string }
         short_id: { type: string }
@@ -249,7 +263,8 @@ components:
         status: { $ref: "#/components/schemas/Status" }
         failure_reason: { type: [string, "null"] }
         idempotency_key: { type: string }
-        created_at: { type: integer }
+        document_date: { type: string, format: date, description: "The business date: the day the money was collected." }
+        created_at: { type: integer, description: "When it was recorded (epoch millis): audit." }
         invoice:
           description: |
             Only in `GET /payments/{ref}` and the link answer. `null` when the payment has no invoice;
@@ -262,6 +277,8 @@ components:
               properties:
                 id: { type: string }
                 number: { type: [integer, "null"] }
+                display_number: { type: [string, "null"], description: "invoice 2.0: the external number if there is one, else the internal one." }
+                document_date: { type: [string, "null"], format: date, description: "invoice 2.0: the invoice date." }
                 source: { type: [string, "null"], enum: [local, stripe, manual, null] }
                 external_refs: { type: [array, "null"], items: { type: object } }
                 total_cents: { type: integer }

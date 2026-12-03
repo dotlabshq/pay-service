@@ -4,6 +4,7 @@ import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { requireOrg } from '@baseworks/org/hono'
 import { createCustomersClient, CustomersError } from '@baseworks/customers'
+import { documentDate, DocumentDateError } from '@baseworks/core/document-date'
 import { auditOf, requireAuth } from '../lib/auth.js'
 import { permit, type OrgAccess } from '../lib/org.js'
 import { readInvoice } from '../lib/invoice.js'
@@ -17,6 +18,7 @@ const Charge = z.object({
   invoice_id: z.string().min(1).optional(),
   provider: z.enum(['manual', 'mock', 'stripe']).optional(),
   idempotency_key: z.string().min(1),
+  document_date: documentDate(z),
   simulate_failure: z.boolean().optional(),
   status: z.enum(['succeeded', 'failed']).optional(),
   provider_ref: z.string().optional(),
@@ -48,7 +50,8 @@ function renamed(body: unknown): unknown {
 const snakeBody = <T extends z.ZodTypeAny>(schema: T) => zValidator('json', z.preprocess(renamed, schema) as unknown as T)
 
 function fail(err: unknown): never {
-  if (err instanceof StoreError) throw err
+  // a refusal (the store's, or core's about a date) keeps its status and code
+  if (err instanceof StoreError || err instanceof DocumentDateError) throw err
   throw new StoreError(500, 'internal', (err as Error).message)
 }
 
@@ -96,9 +99,10 @@ export function payRouter(store: Store, orgBaseUrl: string, customersBaseUrl: st
   app.get('/payments', permit(org, 'payment.read'), async (c) => {
     const status = c.req.query('status'); const customer = c.req.query('customer_id') ?? c.req.query('customer')
     const invoice = c.req.query('invoice_id')
+    const from = c.req.query('from'); const to = c.req.query('to') // days; the store refuses what is not a window
     const limit = Math.max(Math.min(parseInt(c.req.query('limit') ?? '1000', 10) || 1000, 1000), 1)
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0', 10) || 0, 0)
-    const page = pageOf(await store.listPayments(orgOf(c), { limit: limit + 1, offset, ...(status ? { status } : {}), ...(customer ? { customer_id: customer } : {}), ...(invoice ? { invoice_id: invoice } : {}) }), limit, offset)
+    const page = pageOf(await store.listPayments(orgOf(c), { limit: limit + 1, offset, ...(status ? { status } : {}), ...(customer ? { customer_id: customer } : {}), ...(invoice ? { invoice_id: invoice } : {}), ...(from !== undefined ? { from } : {}), ...(to !== undefined ? { to } : {}) }), limit, offset)
     return c.json({ payments: page.rows, next_offset: page.next_offset })
   })
   app.get('/payments/:ref', permit(org, 'payment.read'), async (c) => {
@@ -127,6 +131,7 @@ export function payRouter(store: Store, orgBaseUrl: string, customersBaseUrl: st
       amount_cents: body.amount_cents, currency: body.currency,
       ...(body.invoice_id ? { invoice_id: body.invoice_id } : {}),
       provider: body.provider ?? 'manual', idempotency_key: body.idempotency_key,
+      ...(body.document_date !== undefined ? { document_date: body.document_date } : {}),
       ...(body.simulate_failure ? { simulate_failure: true } : {}),
       ...(isService && body.status ? { status: body.status } : {}),
       ...(isService && body.provider_ref ? { provider_ref: body.provider_ref } : {}),

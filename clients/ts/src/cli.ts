@@ -7,7 +7,7 @@ import type { ApiClient } from '@baseworks/cli/client'
  * The `payments` command group for pay-service:
  *
  *   program.addCommand(buildPayCommand({ http, cliName: 'dtab' }))
- *   → dtab payments charge | ls | get
+ *   → dtab payments charge (--document-date) | ls (--from --to) | get
  *
  * `http` carries the identity token and must send the active org (X-Org-Id).
  */
@@ -33,20 +33,24 @@ type PayRow = {
   id: string; short_id: string; customer_name: string | null; customer_id: string
   amount_cents: number; currency: string; provider: string; status: string
   invoice_id: string | null; provider_ref: string; failure_reason: string | null; idempotency_key: string
+  document_date: string
 }
 
 export function buildPayCommand(deps: PayCliDeps): Command {
   const { http } = deps
   const cli = deps.cliName ?? 'cli'
-  const list = async (opts: { output: string; status?: string; customer?: string }) => {
+  const list = async (opts: { output: string; status?: string; customer?: string; from?: string; to?: string }) => {
     const q = new URLSearchParams()
     if (opts.status) q.set('status', opts.status)
     if (opts.customer) q.set('customer', opts.customer)
+    if (opts.from !== undefined) q.set('from', opts.from)
+    if (opts.to !== undefined) q.set('to', opts.to)
     const qs = q.toString()
     const res = await http.get<{ payments: PayRow[] }>(`/payments${qs ? `?${qs}` : ''}`).catch(die)
     printOutput(res.payments, opts.output, (wide) => {
       table(res.payments, [
         { key: 'short_id', label: 'ID' },
+        { key: 'document_date', label: 'DATE', fmt: (v) => (v as string) ?? '—' },
         { key: 'customer_name', label: 'CUSTOMER', fmt: (v, r) => (v as string) ?? (r as PayRow).customer_id },
         { key: 'amount_cents', label: 'AMOUNT', fmt: (v, r) => fmtMoney(v as number, (r as PayRow).currency) },
         { key: 'provider', label: 'PROVIDER' },
@@ -64,8 +68,9 @@ export function buildPayCommand(deps: PayCliDeps): Command {
   const cmd = new Command('payments').alias('pay').description('Payment collection — charge a customer against a provider')
     .option(...outputOption()).option('--status <status>', 'succeeded | failed')
     .action(list)
-  cmd.addCommand(new Command('ls').option(...outputOption()).option('--status <status>').option('--customer <ref>').description('List payments')
-    .action(function (this: Command) { const s = this.opts() as { output?: string; status?: string; customer?: string }; const p = (this.parent?.opts() ?? {}) as { output?: string; status?: string; customer?: string }; return list({ output: s.output && s.output !== 'table' ? s.output : p.output ?? 'table', status: s.status ?? p.status, customer: s.customer ?? p.customer }) }))
+  cmd.addCommand(new Command('ls').option(...outputOption()).option('--status <status>').option('--customer <ref>')
+    .option('--from <date>', 'Payment date on or after, YYYY-MM-DD').option('--to <date>', 'Payment date on or before, YYYY-MM-DD').description('List payments')
+    .action(function (this: Command) { const s = this.opts() as { output?: string; status?: string; customer?: string; from?: string; to?: string }; const p = (this.parent?.opts() ?? {}) as { output?: string; status?: string; customer?: string }; return list({ output: s.output && s.output !== 'table' ? s.output : p.output ?? 'table', status: s.status ?? p.status, customer: s.customer ?? p.customer, from: s.from, to: s.to }) }))
   cmd.addCommand(new Command('charge').description('Charge a customer (idempotent by --key)')
     .requiredOption('--customer <ref>', 'Customer id / short_id / external_id')
     .requiredOption('--amount <amount>', 'Amount, e.g. 50.00')
@@ -73,26 +78,28 @@ export function buildPayCommand(deps: PayCliDeps): Command {
     .option('--currency <cur>', 'ISO-4217 currency', 'USD')
     .option('--provider <name>', 'manual | mock', 'manual')
     .option('--invoice <ref>', 'Invoice this payment settles')
+    .option('--document-date <date>', 'Day the money was collected, YYYY-MM-DD (default today in UTC; not in the future)')
     .option('--fail', 'Simulate a provider decline (test)')
-    .action(async (o: { customer: string; amount: string; key: string; currency: string; provider: string; invoice?: string; fail?: boolean }) => {
+    .action(async (o: { customer: string; amount: string; key: string; currency: string; provider: string; invoice?: string; documentDate?: string; fail?: boolean }) => {
       const body = {
         customer_id: o.customer, amount_cents: toCents(o.amount, '--amount'), currency: o.currency,
         provider: o.provider, idempotency_key: o.key,
         ...(o.invoice ? { invoice_id: o.invoice } : {}),
+        ...(o.documentDate !== undefined ? { document_date: o.documentDate } : {}),
         ...(o.fail ? { simulate_failure: true } : {}),
       }
       const res = await http.post<{ payment: PayRow }>('/payments', body).catch(die)
       const p = res.payment
       if (p.status === 'succeeded') success(`Charged ${fmtMoney(p.amount_cents, p.currency)} — ${p.status}`)
       else console.log(`  ✗ Payment ${p.status}: ${p.failure_reason ?? ''}`)
-      kv([['id', p.short_id], ['status', p.status], ['provider', p.provider], ['amount', fmtMoney(p.amount_cents, p.currency)], ['provider_ref', p.provider_ref]])
+      kv([['id', p.short_id], ['date', p.document_date ?? '—'], ['status', p.status], ['provider', p.provider], ['amount', fmtMoney(p.amount_cents, p.currency)], ['provider_ref', p.provider_ref]])
     }))
   cmd.addCommand(new Command('get').argument('<ref>').description('Show a payment').option(...outputOption())
     .action(async (ref: string, o: { output: string }) => {
       const res = await http.get<{ payment: PayRow }>(`/payments/${ref}`).catch(die)
       const p = res.payment
       printOutput(p as unknown as Record<string, unknown>, o.output, () => kv([
-        ['id', p.short_id], ['customer', p.customer_name ?? p.customer_id], ['amount', fmtMoney(p.amount_cents, p.currency)],
+        ['id', p.short_id], ['date', p.document_date ?? '—'], ['customer', p.customer_name ?? p.customer_id], ['amount', fmtMoney(p.amount_cents, p.currency)],
         ['provider', p.provider], ['status', p.status], ['invoice', p.invoice_id ?? '—'],
         ['provider_ref', p.provider_ref], ['key', p.idempotency_key], ['full_id', p.id],
       ]), 'id')

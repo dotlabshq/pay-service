@@ -19,8 +19,9 @@ let n = 0
 const json = async <T = Record<string, any>>(res: Response) => (await res.json()) as T
 const CUSTOMERS = { 'cus-1': { id: 'cus-1', name: 'Acme' } }
 const INVOICE_V10 = { id: 'inv-1', number: 12, status: 'finalized', total_cents: 5000, currency: 'EUR' }
+const INVOICE_V20 = { id: 'inv-3', number: 7, number_text: 'BSF2026000000007', external_number: 'GIB2026000000042', display_number: 'GIB2026000000042', document_date: '2026-03-05', source: 'local', external_refs: [], total_cents: 100, currency: 'TRY', payment_status: 'unpaid' }
 const INVOICE_V11 = { id: 'inv-2', number: null, source: 'stripe', external_refs: [{ system: 'stripe', id: 'in_1', number: 'ABC-001' }], total_cents: 900, currency: 'USD', payment_status: 'paid' }
-const arrange = (role = 'owner', o: FakeOrgOptions = {}) => { restore?.(); restore = fakeOrgService({ [orgId]: role }, { customers: CUSTOMERS, invoices: { 'inv-1': INVOICE_V10, 'inv-2': INVOICE_V11 }, ...o }) }
+const arrange = (role = 'owner', o: FakeOrgOptions = {}) => { restore?.(); restore = fakeOrgService({ [orgId]: role }, { customers: CUSTOMERS, invoices: { 'inv-1': INVOICE_V10, 'inv-2': INVOICE_V11, 'inv-3': INVOICE_V20 }, ...o }) }
 const raw = () => new FoldBase({ baseUrl: fb.base, token: fb.svcToken, tenant: orgId }).withAuth({ uid: 'pay-service', role: 'admin' })
 const charge = async (extra: Record<string, unknown> = {}, token?: string) => {
   const res = await app.post('/api/payments', { customer_id: 'cus-1', amount_cents: 5000, currency: 'EUR', idempotency_key: `k-${++n}`, ...extra }, token ? { token } : {})
@@ -48,7 +49,7 @@ describe('GET /payments/:ref embeds the invoice', () => {
   it('an invoice of invoice-service 1.0 (no source, refs or payment_status) reads those as null; number is kept', async () => {
     const p = await charge({ invoice_id: 'inv-1' })
     const got = (await json<{ payment: Record<string, any> }>(await app.get(`/api/payments/${p['id']}`))).payment
-    expect(got['invoice']).toEqual({ id: 'inv-1', number: 12, source: null, external_refs: null, total_cents: 5000, currency: 'EUR', payment_status: null })
+    expect(got['invoice']).toEqual({ id: 'inv-1', number: 12, display_number: null, document_date: null, source: null, external_refs: null, total_cents: 5000, currency: 'EUR', payment_status: null })
     expect(got).not.toHaveProperty('invoice_unavailable')
     expect(got['invoice_id']).toBe('inv-1')
   })
@@ -56,7 +57,13 @@ describe('GET /payments/:ref embeds the invoice', () => {
   it('an invoice of 1.1 shows source, external refs and payment status; a mirror has no number', async () => {
     const p = await charge({ invoice_id: 'inv-2' })
     const got = (await json<{ payment: Record<string, any> }>(await app.get(`/api/payments/${p['short_id']}`))).payment
-    expect(got['invoice']).toEqual({ id: 'inv-2', number: null, source: 'stripe', external_refs: [{ system: 'stripe', id: 'in_1', number: 'ABC-001' }], total_cents: 900, currency: 'USD', payment_status: 'paid' })
+    expect(got['invoice']).toEqual({ id: 'inv-2', number: null, display_number: null, document_date: null, source: 'stripe', external_refs: [{ system: 'stripe', id: 'in_1', number: 'ABC-001' }], total_cents: 900, currency: 'USD', payment_status: 'paid' })
+  })
+
+  it('an invoice of 2.0 shows its display number and document date; the internal number stays', async () => {
+    const p = await charge({ invoice_id: 'inv-3' })
+    const got = (await json<{ payment: Record<string, any> }>(await app.get(`/api/payments/${p['id']}`))).payment
+    expect(got['invoice']).toEqual({ id: 'inv-3', number: 7, display_number: 'GIB2026000000042', document_date: '2026-03-05', source: 'local', external_refs: [], total_cents: 100, currency: 'TRY', payment_status: 'unpaid' })
   })
 
   it('invoice-service is asked with the request\'s own token and the resolved org, at its /invoices/:ref', async () => {

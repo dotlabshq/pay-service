@@ -1,6 +1,6 @@
 {
   "name": "@dotlabshq/pay-service",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -13,9 +13,10 @@
   },
   "dependencies": {
     "@baseworks/auth": "workspace:*",
-    "@baseworks/core": "workspace:*",
+    "@baseworks/core": "workspace:^0.6.0",
     "@baseworks/customers": "workspace:*",
     "@baseworks/foldbase": "workspace:*",
+    "@baseworks/invoice": "workspace:^2.0.0",
     "@baseworks/org": "workspace:*",
     "@baseworks/pay": "workspace:*",
     "@baseworks/sdk": "workspace:*"

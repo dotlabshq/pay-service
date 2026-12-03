@@ -16,6 +16,7 @@ export const typeDefs = /* GraphQL */ `
     provider: String!
     providerRef: String!
     invoiceId: String
+    documentDate: String!
     createdAt: Float!
     customer: Customer
   }
@@ -42,6 +43,7 @@ export const resolvers = {
     amountCents: (p: Payment) => p.amount_cents,
     providerRef: (p: Payment) => p.provider_ref,
     invoiceId: (p: Payment) => p.invoice_id,
+    documentDate: (p: Payment) => p.document_date,
     createdAt: (p: Payment) => p.created_at,
     customer: (parent: Payment, _: unknown, ctx: PayGraphContext) => ctx.customerLoader.load(parent.customer_id),
   },

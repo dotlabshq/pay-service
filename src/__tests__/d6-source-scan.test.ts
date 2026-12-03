@@ -1,0 +1,51 @@
+/**
+ * Workspace ADR 0010 D6: business code decides a date or an order from `document_date`, never from `created_at` or the
+ * clock. This scans the service's and the client's sources; every hit is on the allow-list with its reason. A rule that
+ * matches nothing any more is an error too, so the list cannot go stale. The "today" default is core's
+ * (`resolveDocumentDate`), so it does not appear here at all.
+ */
+import { readdirSync, readFileSync } from 'node:fs'
+import { join, relative, resolve } from 'node:path'
+import { describe, expect, it } from 'vitest'
+
+const root = resolve(import.meta.dirname, '../..')
+const files = (dir: string): string[] =>
+  readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? (e.name === '__tests__' ? [] : files(join(dir, e.name))) : e.name.endsWith('.ts') ? [join(dir, e.name)] : [])
+
+const WATCHED = /created_at|createdAt|Date\.now\(|new Date\(|Date\.parse\(|\.getTime\(|todayUtc\(/
+
+const ALLOWED: Array<{ file: string; line: RegExp; reason: string }> = [
+  { file: 'src/store.ts', line: /\bat: Date\.now\(\)/, reason: 'audit: the `at` of an event (it folds into created_at)' },
+  { file: 'src/store.ts', line: /^periodOf\(todayUtc\(\), r\)$/, reason: 'no date is decided: periodOf is only asked whether `from` is after `to`' },
+  { file: 'src/store.ts', line: /^const documentDateOf = .*r\.document_date \|\| documentDateFromMs\(r\.created_at\)$/, reason: 'D1 default for rows before 1.2.0 only: the day they were recorded is the only date they have' },
+  { file: 'src/store.ts', line: /\{ created_at: \{ (gte|lt): documentDateToMs\(/, reason: 'rows before 1.2.0 only: the list window, as the instants its days span' },
+  { file: 'src/store.ts', line: /document_date: documentDateOf\(r\), created_at: r\.created_at,$/, reason: 'audit field, answered as it is' },
+  { file: 'src/store.ts', line: /\['-document_date', '-created_at', '-id'\]/, reason: 'D3: the list order (document_date, created_at, id)' },
+  { file: 'src/store.ts', line: /\['-created_at', '-id'\]/, reason: 'D3: rows before 1.2.0, whose day follows created_at' },
+  { file: 'clients/ts/src/types.ts', line: /^created_at: number$|\bcreatedAt\b|'created_at'/, reason: 'the audit field and its deprecated alias, as types' },
+  { file: 'clients/ts/src/projections.ts', line: /^created_at: e\.at,$/, reason: 'audit: the row\'s creation instant' },
+  { file: 'clients/ts/src/graphql.ts', line: /createdAt/, reason: 'the audit field, answered as it is' },
+]
+
+const hits = [join(root, 'src'), join(root, 'clients/ts/src')].flatMap(files).flatMap((f) =>
+  readFileSync(f, 'utf8').split('\n').flatMap((raw, i) => {
+    const text = raw.trim()
+    if (/^(\/\/|\*|\/\*)/.test(text)) return [] // comments say things; code does them
+    return WATCHED.test(text) ? [{ file: relative(root, f), n: i + 1, text }] : []
+  }))
+const allows = (h: { file: string; text: string }) => ALLOWED.some((a) => a.file === h.file && a.line.test(h.text))
+
+describe('D6: no business rule reads created_at or the clock', () => {
+  it('every use is on the allow-list, with a reason', () => {
+    expect(hits.filter((h) => !allows(h)).map((h) => `${h.file}:${h.n}  ${h.text}`)).toEqual([])
+  })
+  it('the allow-list has no rule that matches nothing', () => {
+    expect(ALLOWED.filter((a) => !hits.some((h) => h.file === a.file && a.line.test(h.text))).map((a) => a.reason)).toEqual([])
+  })
+  it('the scan would catch a date or an order chosen by them', () => {
+    for (const text of ['const day = documentDateFromMs(row.created_at)', 'const day = new Date().toISOString().slice(0, 10)', 'const day = todayUtc()', 'rows.sort((a, b) => b.created_at - a.created_at)']) {
+      expect(WATCHED.test(text) && !allows({ file: 'src/store.ts', text }), text).toBe(true)
+    }
+  })
+})

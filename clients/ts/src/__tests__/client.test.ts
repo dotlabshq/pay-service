@@ -3,7 +3,7 @@ import { createPayClient, PayError } from '../client.js'
 
 const ROW = {
   id: 'p-1', short_id: 'py1', customer_id: 'c-1', customer_name: 'Acme', amount_cents: 5000, currency: 'USD', invoice_id: null,
-  provider: 'manual', provider_ref: 'manual:py1', status: 'succeeded', failure_reason: null, idempotency_key: 'k-1', created_at: 7,
+  provider: 'manual', provider_ref: 'manual:py1', status: 'succeeded', failure_reason: null, idempotency_key: 'k-1', document_date: '2026-03-05', created_at: 7,
 }
 
 function fake(status = 200, body: unknown = { payment: ROW }) {
@@ -66,6 +66,20 @@ describe('PayClient', () => {
     expect(f.seen[1]!.url).toBe('http://pay.test/payments?customer=c-1')
     expect(rows[0]!.invoiceId).toBeNull()
     expect(rows[0]!.providerRef).toBe('manual:py1')
+  })
+
+  it('charge sends document_date, and the list asks for a window of days (1.2.0)', async () => {
+    const f = fake()
+    await createPayClient({ base_url: 'http://pay.test', fetch: f.fetch }).charge({ customer_id: 'c-1', amount_cents: 1, currency: 'USD', idempotency_key: 'k', document_date: '2026-03-05' })
+    expect(f.seen[0]!.body).toMatchObject({ document_date: '2026-03-05' })
+    const g = fake(200, { payments: [ROW], next_offset: null })
+    const pay = createPayClient({ base_url: 'http://pay.test', fetch: g.fetch })
+    expect((await pay.list({ from: '2026-03-01', to: '2026-03-31' }))[0]!.document_date).toBe('2026-03-05')
+    await pay.listPage({ from: '2026-03-01', limit: 2, offset: 4 })
+    await pay.list({ from: '' }) // sent as it is: the service refuses it, rather than answering everything
+    expect(g.seen.map((s) => s.url)).toEqual([
+      'http://pay.test/payments?from=2026-03-01&to=2026-03-31', 'http://pay.test/payments?from=2026-03-01&limit=2&offset=4', 'http://pay.test/payments?from=',
+    ])
   })
 
   it('errors carry status and code', async () => {

@@ -1,7 +1,7 @@
 import { chargeBody, withAliases, type Payment, type PaymentFields, type ChargeInput } from './types.js'
 
 export type {
-  Payment, PaymentFields, PaymentAliases, PaymentInvoice, PaymentWithInvoice, Provider, PaymentStatus, PaymentRow, ChargeInput, ChargeFields, ChargeFieldsDeprecated,
+  Payment, PaymentFields, PaymentAliases, PaymentInvoice, PaymentWithInvoice, Provider, PaymentStatus, PaymentRow, ChargeInput, ChargeFields, ChargeFieldsDeprecated, DocumentDate,
 } from './types.js'
 
 export interface PayClientOptions {
@@ -16,6 +16,21 @@ export interface PayClientOptions {
   /** @deprecated Read `org_id`. Accepted until the last caller has moved. */
   orgId?: string
   fetch?: typeof fetch
+}
+
+/** The list's filters. All combine with AND. */
+export interface ListPaymentsOptions {
+  status?: string
+  invoice_id?: string
+  customer_id?: string
+  /** @deprecated Read `customer_id`. */
+  customerId?: string
+  /** Only payments dated this day or later (`document_date`, `YYYY-MM-DD`; 1.2.0). */
+  from?: string
+  /** Only payments dated this day or earlier (`document_date`, `YYYY-MM-DD`; 1.2.0). */
+  to?: string
+  limit?: number
+  offset?: number
 }
 
 /** Thrown on any non-2xx response from pay-service. */
@@ -98,16 +113,18 @@ export class PayClient {
   async charge(input: ChargeInput): Promise<Payment> {
     return withAliases((await this.api<{ payment: PaymentFields }>('POST', '/payments', chargeBody(input))).payment)
   }
-  async list(opts: { status?: string; invoice_id?: string; customer_id?: string; /** @deprecated Read `customer_id`. */ customerId?: string; limit?: number; offset?: number } = {}): Promise<Payment[]> {
+  async list(opts: ListPaymentsOptions = {}): Promise<Payment[]> {
     return (await this.listPage(opts)).payments
   }
   /** One page (default and at most 1000) and `next_offset` (null on the last page): pass it back as `offset`. */
-  async listPage(opts: { status?: string; invoice_id?: string; customer_id?: string; /** @deprecated Read `customer_id`. */ customerId?: string; limit?: number; offset?: number } = {}): Promise<{ payments: Payment[]; next_offset?: number | null }> {
+  async listPage(opts: ListPaymentsOptions = {}): Promise<{ payments: Payment[]; next_offset?: number | null }> {
     const q = new URLSearchParams()
     if (opts.status) q.set('status', opts.status)
     if (opts.invoice_id) q.set('invoice_id', opts.invoice_id)
     const customer = opts.customer_id ?? opts.customerId // deprecated spelling
     if (customer) q.set('customer', customer)
+    if (opts.from !== undefined) q.set('from', opts.from)
+    if (opts.to !== undefined) q.set('to', opts.to)
     if (opts.limit !== undefined) q.set('limit', String(opts.limit))
     if (opts.offset !== undefined) q.set('offset', String(opts.offset))
     const qs = q.toString()

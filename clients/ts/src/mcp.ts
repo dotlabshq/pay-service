@@ -13,6 +13,7 @@
  * `simulate_failure` test hook.
  */
 import { z } from 'zod'
+import { documentDate, documentDateRange, DOCUMENT_DATE_FROM_DESCRIPTION, DOCUMENT_DATE_TO_DESCRIPTION } from '@baseworks/core/document-date'
 import { defineTool, encodeCursor, pageArgs, withPaging, type McpTool } from '@baseworks/mcp'
 import type { PayClient } from './client.js'
 
@@ -20,6 +21,8 @@ import type { PayClient } from './client.js'
 export interface PayMcpClients { pay: PayClient }
 
 const PAGED = 'Paged: at most `limit` (default 100, max 500); when `next` is not null there is more: call again with the same filters and `cursor: next`.'
+/** What a model must know about the default day: it is UTC's, not the person's. */
+const SEND_THE_DAY = 'Send the day the user means. Omitted, it is today in UTC, which is still yesterday in Türkiye between 00:00 and 03:00.'
 const nextOf = (next_offset: number | null | undefined) => (next_offset == null ? null : encodeCursor(next_offset))
 
 export function payTools(): McpTool<PayMcpClients>[] {
@@ -28,17 +31,19 @@ export function payTools(): McpTool<PayMcpClients>[] {
       name: 'pay_list',
       title: 'List payments',
       description:
-        'Lists the payments the organization has recorded (money collected from customers), newest first, with their amount, currency, status (`succeeded` or `failed`), provider and the customer they came from. ' +
-        'Narrow with `status` or `customer_id` (a customer\'s id, short id or external id as the customer directory knows it). Amounts are integer cents: 5000 is 50.00. ' +
+        'Lists the payments the organization has recorded (money collected from customers), newest `document_date` (the day the money was collected) first, with their date, amount, currency, status (`succeeded` or `failed`), provider and the customer they came from. ' +
+        'Narrow with `from` / `to` (payment dates `YYYY-MM-DD`, both included; send the days the user means), `status` or `customer_id` (a customer\'s id, short id or external id as the customer directory knows it). Amounts are integer cents: 5000 is 50.00. ' +
         `Returns \`{ payments, next }\`. ${PAGED} Use pay_get when you know the one you want. Read only.`,
       input: z.object(withPaging(z, {
+        from: documentDateRange(z).from.describe(DOCUMENT_DATE_FROM_DESCRIPTION),
+        to: documentDateRange(z).to.describe(DOCUMENT_DATE_TO_DESCRIPTION),
         status: z.enum(['succeeded', 'failed']).optional().describe('Only payments with this outcome.'),
         customer_id: z.string().min(1).optional().describe('Only payments from this customer.'),
       })),
       access: 'read',
       permission: 'payment.read',
-      run: async (ctx: { clients: PayMcpClients }, a: { status?: string; customer_id?: string; limit?: number; cursor?: string }) => {
-        const res = await ctx.clients.pay.listPage({ ...pageArgs(a), ...(a.status ? { status: a.status } : {}), ...(a.customer_id ? { customer_id: a.customer_id } : {}) })
+      run: async (ctx: { clients: PayMcpClients }, a: { from?: string; to?: string; status?: string; customer_id?: string; limit?: number; cursor?: string }) => {
+        const res = await ctx.clients.pay.listPage({ ...pageArgs(a), ...(a.from !== undefined ? { from: a.from } : {}), ...(a.to !== undefined ? { to: a.to } : {}), ...(a.status ? { status: a.status } : {}), ...(a.customer_id ? { customer_id: a.customer_id } : {}) })
         return { payments: res.payments, next: nextOf(res.next_offset) }
       },
     }),
@@ -47,7 +52,7 @@ export function payTools(): McpTool<PayMcpClients>[] {
       name: 'pay_get',
       title: 'Get one payment',
       description:
-        'Returns one payment in full: customer (id and the name as it was when charged), `amount_cents`, `currency`, `status`, `failure_reason` when it failed, `provider`, the provider\'s own `provider_ref`, the `invoice_id` it settles if any, and its `idempotency_key`. ' +
+        'Returns one payment in full: `document_date` (the day the money was collected), customer (id and the name as it was when charged), `amount_cents`, `currency`, `status`, `failure_reason` when it failed, `provider`, the provider\'s own `provider_ref`, the `invoice_id` it settles if any, and its `idempotency_key`. ' +
         '`ref` is the payment\'s id, its short id, or the idempotency key it was charged with. Fails with `not_found` if there is no such payment. Read only.',
       input: z.object({ ref: z.string().min(1).describe('The payment\'s id, short id or idempotency key.') }),
       access: 'read',
@@ -62,6 +67,7 @@ export function payTools(): McpTool<PayMcpClients>[] {
         'Records money collected from a customer and returns the payment. WRITES, and the record is permanent: there is no way to undo or edit a payment from here. ' +
         'With provider `manual` (the default) it writes down money that arrived some other way (a transfer, cash); it does not take money from anyone. `mock` is a pretend gateway for trying a flow out. ' +
         'Always ask the person for the amount, currency and which customer before calling it. `amount_cents` is an integer number of cents (50.00 is 5000). ' +
+        `\`document_date\` is the day the money was collected (\`YYYY-MM-DD\`; a future day is refused). ${SEND_THE_DAY} ` +
         '`idempotency_key` makes it safe to retry: charging again with the same key returns the payment that already exists and records nothing new, so choose a key that names this one collection (an invoice id and a sequence, say) and reuse it when you retry; never invent a fresh key for a retry. ' +
         '`customer_id` is a customer reference (id, short id or external id): an unknown one fails with `customer_not_found` and nothing is recorded. ' +
         'It is recorded as you, the agent acting for the person who connected you.',
@@ -70,12 +76,13 @@ export function payTools(): McpTool<PayMcpClients>[] {
         amount_cents: z.number().int().positive().describe('Amount in integer cents, greater than zero. 50.00 is 5000.'),
         currency: z.string().length(3).describe('ISO 4217 code, e.g. EUR, USD, TRY.'),
         idempotency_key: z.string().min(1).describe('Names this one collection; the same key never records twice.'),
+        document_date: documentDate(z).describe(`The day the money was collected, YYYY-MM-DD; a future date is refused. ${SEND_THE_DAY}`),
         invoice_id: z.string().min(1).optional().describe('The invoice this settles, if any. It is not checked against the invoice service.'),
         provider: z.enum(['manual', 'mock']).optional().describe('`manual` (default): record money collected elsewhere. `mock`: a simulated gateway.'),
       }),
       access: 'write',
       permission: 'payment.charge',
-      run: async (ctx: { clients: PayMcpClients }, a: { customer_id: string; amount_cents: number; currency: string; idempotency_key: string; invoice_id?: string; provider?: 'manual' | 'mock' }) =>
+      run: async (ctx: { clients: PayMcpClients }, a: { customer_id: string; amount_cents: number; currency: string; idempotency_key: string; document_date?: string; invoice_id?: string; provider?: 'manual' | 'mock' }) =>
         ({ payment: await ctx.clients.pay.charge(a) }),
     }),
   ]

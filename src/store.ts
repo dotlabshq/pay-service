@@ -3,6 +3,9 @@ import { type FoldBase, FoldBaseError } from '@baseworks/foldbase'
 import { PaymentEvents } from '@baseworks/pay/events'
 import type { PaymentFields, PaymentRow, Provider, PaymentStatus } from '@baseworks/pay'
 import { generateShortId } from '@baseworks/core'
+import {
+  compareDocumentOrder, documentDateFromMs, documentDateToMs, parseDocumentDate, periodOf, resolveDocumentDate, todayUtc,
+} from '@baseworks/core/document-date'
 import type { EmitAudit } from '@baseworks/auth/principal'
 
 /**
@@ -28,11 +31,43 @@ export class StoreError extends Error {
 
 const orNull = (s: string): string | null => (s === '' ? null : s)
 
+/**
+ * The business date of a row (workspace ADR 0010). One recorded before 1.2.0 holds none: its day is that of the instant
+ * it was recorded, in UTC, worked out here and never written back.
+ */
+const documentDateOf = (r: PaymentRow): string => r.document_date || documentDateFromMs(r.created_at)
+
+/** `from` / `to`: calendar days, both included, compared with `document_date`. */
+export interface DateRange { from?: string; to?: string }
+
+/** Refuses a window that is not one (`from` after `to`, or not a day). */
+function checkRange({ from, to }: DateRange): DateRange {
+  const r = {
+    ...(from !== undefined ? { from: parseDocumentDate(from) } : {}),
+    ...(to !== undefined ? { to: parseDocumentDate(to) } : {}),
+  }
+  periodOf(todayUtc(), r)
+  return r
+}
+
+const DAY_MS = 86_400_000
+/** The window over rows that hold their day. */
+const dayBounds = (r: DateRange) => [
+  ...(r.from !== undefined ? [{ document_date: { gte: r.from } }] : []),
+  ...(r.to !== undefined ? [{ document_date: { lte: r.to } }] : []),
+]
+/** The same window over rows from before 1.2.0, whose day is that of `created_at`: as the instants those days span. */
+const legacyBounds = (r: DateRange) => [
+  ...(r.from !== undefined ? [{ created_at: { gte: documentDateToMs(parseDocumentDate(r.from)) } }] : []),
+  ...(r.to !== undefined ? [{ created_at: { lt: documentDateToMs(parseDocumentDate(r.to)) + DAY_MS } }] : []),
+]
+
 const toPayment = (r: PaymentRow): PaymentFields => ({
   id: r.id, short_id: r.short_id, customer_id: r.customer_id, customer_name: orNull(r.customer_name),
   amount_cents: r.amount_cents, currency: r.currency, invoice_id: orNull(r.invoice_id),
   provider: r.provider, provider_ref: r.provider_ref, status: r.status,
-  failure_reason: orNull(r.failure_reason), idempotency_key: r.idempotency_key, created_at: r.created_at,
+  failure_reason: orNull(r.failure_reason), idempotency_key: r.idempotency_key,
+  document_date: documentDateOf(r), created_at: r.created_at,
 })
 
 /** Run a charge through a provider. Synchronous for the built-in providers:
@@ -51,6 +86,8 @@ export interface ChargeArgs {
   invoice_id?: string
   provider: Provider
   idempotency_key: string
+  /** The day the money was collected; absent is today in UTC, a future day is refused. */
+  document_date?: string
   simulate_failure?: boolean
   /** Record-only outcome for an external provider (stripe). Bypasses runProvider. */
   status?: PaymentStatus
@@ -89,14 +126,35 @@ export function createStore(fb: FoldBase) {
   async function getPayment(orgId: string, ref: string): Promise<PaymentFields | null> {
     const r = await paymentRowByRef(orgId, ref); return r ? toPayment(r) : null
   }
-  async function listPayments(orgId: string, opts: { status?: string; customer_id?: string; invoice_id?: string; limit?: number; offset?: number } = {}): Promise<PaymentFields[]> {
+  /** The first `count` rows of a query, in as many reads as the read model's page size asks. */
+  async function take(orgId: string, and: unknown[], sort: string[], count: number): Promise<PaymentRow[]> {
     const { q } = scoped(orgId)
-    const where: Record<string, { eq: string }> = {}
-    if (opts.status) where['status'] = { eq: opts.status }
-    if (opts.customer_id) where['customer_id'] = { eq: opts.customer_id }
-    if (opts.invoice_id) where['invoice_id'] = { eq: opts.invoice_id }
-    const res = await q.query<PaymentRow>('payments', { ...(Object.keys(where).length ? { where } : {}), sort: ['-created_at', '-id'], limit: opts.limit ?? 1000, offset: opts.offset ?? 0 })
-    return res.rows.map(toPayment)
+    const rows: PaymentRow[] = []
+    while (rows.length < count) {
+      const limit = Math.min(count - rows.length, 10_000)
+      const res = await q.query<PaymentRow>('payments', { where: { and } as never, sort, limit, offset: rows.length })
+      rows.push(...res.rows)
+      if (res.rows.length < limit) break
+    }
+    return rows
+  }
+
+  /**
+   * Newest first by (document_date, created_at, id). The read model cannot compare a day with an instant, so rows that
+   * hold their day and rows from before 1.2.0 are asked for apart, each as many as the page can need, and put in one
+   * order here. Among the older rows the day follows `created_at`, so that order is already theirs.
+   */
+  async function listPayments(orgId: string, opts: { status?: string; customer_id?: string; invoice_id?: string; limit?: number; offset?: number } & DateRange = {}): Promise<PaymentFields[]> {
+    const range = checkRange(opts)
+    const filters: unknown[] = []
+    if (opts.status) filters.push({ status: { eq: opts.status } })
+    if (opts.customer_id) filters.push({ customer_id: { eq: opts.customer_id } })
+    if (opts.invoice_id) filters.push({ invoice_id: { eq: opts.invoice_id } })
+    const offset = opts.offset ?? 0
+    const need = offset + (opts.limit ?? 1000)
+    const dated = await take(orgId, [...filters, { document_date: { ne: null } }, ...dayBounds(range)], ['-document_date', '-created_at', '-id'], need)
+    const legacy = await take(orgId, [...filters, { document_date: { eq: null } }, ...legacyBounds(range)], ['-created_at', '-id'], need)
+    return [...dated, ...legacy].map(toPayment).sort((a, b) => compareDocumentOrder(b, a)).slice(offset, need)
   }
   /** Idempotent charge. A repeated idempotency_key returns the existing payment. */
   async function charge(orgId: string, input: ChargeArgs, audit: Audit): Promise<PaymentFields> {
@@ -104,6 +162,7 @@ export function createStore(fb: FoldBase) {
     const id = paymentStreamId(input.idempotency_key)
     const existing = await getPaymentById(orgId, id)
     if (existing) return existing
+    const document_date = resolveDocumentDate(input.document_date)
     const shortId = generateShortId()
     // External provider (e.g. stripe): the charge already happened off-band, so record
     // the supplied outcome as-is. Built-in providers "run" synchronously.
@@ -116,7 +175,7 @@ export function createStore(fb: FoldBase) {
         customer_id: input.customer_id, customer_name: input.customer_name,
         amount_cents: input.amount_cents, currency: input.currency, invoice_id: input.invoice_id ?? '',
         provider: input.provider, provider_ref: result.provider_ref, status: result.status,
-        failure_reason: result.failure_reason, idempotency_key: input.idempotency_key, short_id: shortId, at: Date.now(),
+        failure_reason: result.failure_reason, idempotency_key: input.idempotency_key, short_id: shortId, document_date, at: Date.now(),
       }, audit)
     } catch (e) {
       // Concurrent charge with the same key → version-0 conflict → return the winner.

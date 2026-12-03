@@ -223,7 +223,7 @@ describe('2. a person\'s session charges; another organization sees none of it',
     traffic.length = 0
     const made = await pay('POST', '/payments', { token: P.bob.session, org: 'acme', body: charge('e2e-1') })
     expect(made.status).toBe(201)
-    expect(made.body['payment']).toMatchObject({ customer_id: customer.id, customer_name: 'Acme Ltd', amount_cents: 2500, currency: 'EUR', provider: 'manual', status: 'succeeded' })
+    expect(made.body['payment']).toMatchObject({ customer_id: customer.id, customer_name: 'Acme Ltd', amount_cents: 2500, currency: 'EUR', provider: 'manual', status: 'succeeded', document_date: new Date(made.body['payment']['created_at']).toISOString().slice(0, 10) })
     expect(Object.keys(made.body['payment']).filter((k) => /[A-Z]/.test(k))).toEqual([])
     // pay asked customers with the realm token this request ran on, for the org's id
     const toCustomers = traffic.filter((t) => t.host === 'customers.test')

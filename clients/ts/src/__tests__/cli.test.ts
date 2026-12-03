@@ -1,6 +1,7 @@
 /// <reference types="vitest/globals" />
 import { beforeAll, afterEach, afterAll, describe, it, expect } from 'vitest'
 import { Command } from 'commander'
+import { http, HttpResponse } from 'msw'
 import { buildPayCommand } from '../cli.js'
 import { createApiClient } from '@baseworks/cli/client'
 import { runCommand, createMocks, server } from '@baseworks/cli/testing'
@@ -18,7 +19,7 @@ beforeAll(() => server.listen({ onUnhandledRequest: 'warn' }))
 afterEach(() => server.resetHandlers())
 afterAll(() => server.close())
 
-const PAID = { id: 'pay-1', short_id: 'py1', customer_name: 'Acme', customer_id: 'c-1', amount_cents: 5000, currency: 'USD', provider: 'manual', provider_ref: 'manual:py1', status: 'succeeded', invoice_id: null, failure_reason: null, idempotency_key: 'k-1' }
+const PAID = { id: 'pay-1', short_id: 'py1', customer_name: 'Acme', customer_id: 'c-1', amount_cents: 5000, currency: 'USD', provider: 'manual', provider_ref: 'manual:py1', status: 'succeeded', invoice_id: null, failure_reason: null, idempotency_key: 'k-1', document_date: '2026-03-05' }
 
 describe('dtab payments', () => {
   it('lists with amount + status', async () => {
@@ -41,6 +42,23 @@ describe('dtab payments', () => {
     expect(r.exitCode).toBe(0)
     expect((cap.body as Record<string, unknown>).simulate_failure).toBe(true)
     expect(r.stdout).toContain('failed'); expect(r.stdout).toContain('card_declined')
+  })
+  it('charge --document-date sends the day; without it none is sent', async () => {
+    const cap = mocks.mockPostCapture('/payments', { payment: PAID })
+    const r = await run(['payments', 'charge', '--customer', 'c-1', '--amount', '5', '--key', 'k-4', '--document-date', '2026-03-05'])
+    expect(r.exitCode).toBe(0)
+    expect((cap.body as Record<string, unknown>).document_date).toBe('2026-03-05')
+    expect(r.stdout).toContain('2026-03-05')
+    await run(['payments', 'charge', '--customer', 'c-1', '--amount', '5', '--key', 'k-5'])
+    expect(cap.body).not.toHaveProperty('document_date')
+  })
+  it('ls --from / --to ask for a window of payment dates and show each date', async () => {
+    let asked = ''
+    server.use(http.get(`${TEST_BASE}/payments`, ({ request }) => { asked = new URL(request.url).search; return HttpResponse.json({ payments: [PAID] }) }))
+    const r = await run(['payments', 'ls', '--from', '2026-03-01', '--to', '2026-03-31'])
+    expect(r.exitCode).toBe(0)
+    expect(asked).toBe('?from=2026-03-01&to=2026-03-31')
+    expect(r.stdout).toContain('2026-03-05')
   })
   it('rejects a sub-cent --amount', async () => {
     const r = await run(['payments', 'charge', '--customer', 'c-1', '--amount', '1.999', '--key', 'k-3'])

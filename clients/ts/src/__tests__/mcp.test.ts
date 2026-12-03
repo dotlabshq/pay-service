@@ -50,6 +50,17 @@ describe('the tool set', () => {
     for (const t of payTools()) expect(t.description.length, t.name).toBeGreaterThan(120)
   })
 
+  it('says which day to send, and what the default is for somebody in Türkiye', () => {
+    const [list, , charge] = payTools()
+    const field = (charge!.input.shape as Record<string, { description?: string }>)['document_date']!.description!
+    for (const text of [charge!.description, field]) {
+      expect(text).toMatch(/Send the day the user means/)
+      expect(text).toMatch(/today in UTC, which is still yesterday in Türkiye between 00:00 and 03:00/)
+    }
+    expect(list!.description).toMatch(/`from` \/ `to`/)
+    expect(Object.keys(list!.input.shape)).toEqual(expect.arrayContaining(['from', 'to']))
+  })
+
   it('does not offer what only a service may say: the outcome fields and the failure hook', () => {
     const shape = JSON.stringify(Object.keys(payTools()[2]!.input.shape))
     expect(shape).not.toMatch(/status|provider_ref|failure_reason|simulate/)
@@ -72,6 +83,18 @@ describe('through a real MCP client', () => {
     calls.length = 0
     await c.callTool({ name: 'pay_list', arguments: {} })
     expect(calls).toEqual([['listPage', { limit: 100, offset: 0 }]])
+  })
+
+  it('document dates: charge sends the day and refuses a future or impossible one; list passes the window on', async () => {
+    const c = await session()
+    const ok = { customer_id: 'c-1', amount_cents: 5, currency: 'EUR', idempotency_key: 'k', document_date: '2026-03-05' }
+    await c.callTool({ name: 'pay_charge', arguments: ok })
+    await c.callTool({ name: 'pay_list', arguments: { from: '2026-03-01', to: '2026-03-31' } })
+    expect(calls).toEqual([['charge', ok], ['listPage', { limit: 100, offset: 0, from: '2026-03-01', to: '2026-03-31' }]])
+    calls.length = 0
+    for (const document_date of ['2999-01-01', '2026-02-30', '2026-03-05T10:00:00Z']) expect(await refused(c, 'pay_charge', { ...ok, document_date }), document_date).toBeTruthy()
+    expect(await refused(c, 'pay_list', { from: 'yesterday' })).toBeTruthy()
+    expect(calls).toEqual([])
   })
 
   it('get: by ref; a missing payment is an error the model can read', async () => {

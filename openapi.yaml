@@ -16,6 +16,12 @@ info:
     the caller supplies the outcome for this service to record as it was; a
     service that did not run the charge must not invent its result.
 
+    **Refunds are recorded, never made.** This service never moves money and
+    never calls a provider. A refund made at the provider is written down on
+    its payment (`PUT /payments/{ref}/refunds/{refund_id}`, 1.3.0), usually by
+    the provider's connector as a service; the payment's own `status` stays
+    `succeeded` and it answers `refunded_cents` and `refund_status`.
+
     Nothing here knows what anything costs. That is catalog's and invoice's
     business; this service records what was collected.
 
@@ -24,7 +30,8 @@ info:
     The resolved org id is also the storage tenant.
 
     **Who may.** What a caller may do is org-service's to say: this service
-    registers two actions with it, `payment.read` and `payment.charge`, and each
+    registers its actions with it (`payment.read`, `payment.charge`,
+    `payment.link_invoice`, `payment.refund_record`), and each
     route names the one it needs (403 `forbidden`, with `permission`, when the
     caller lacks it; 502 `authz_unavailable` when org-service cannot be asked).
     A credential limited to `read` can never charge. The bearer is a realm token
@@ -87,6 +94,7 @@ paths:
         - { name: customer_id, in: query, schema: { type: string }, description: Only this customer's payments. `customer` is the same, as it used to be. }
         - { name: customer, in: query, schema: { type: string }, deprecated: true }
         - { name: invoice_id, in: query, schema: { type: string }, description: Only the payments linked to this invoice. }
+        - { name: refund_status, in: query, schema: { $ref: "#/components/schemas/PaymentRefundStatus" }, description: "Only payments in this refund state (1.3.0). `none` includes every payment recorded before 1.3.0." }
         - { name: from, in: query, schema: { type: string, format: date }, description: "Only payments dated this day or later (`document_date`)." }
         - { name: to, in: query, schema: { type: string, format: date }, description: "Only payments dated this day or earlier (`document_date`)." }
         - { name: limit, in: query, schema: { type: integer, default: 1000, maximum: 1000 } }
@@ -103,7 +111,7 @@ paths:
                   payments:
                     type: array
                     items: { $ref: "#/components/schemas/Payment" }
-        "400": { description: "org_required (no X-Org-Id), invalid_document_date, or invalid_date_range (`from` after `to`)" }
+        "400": { description: "org_required (no X-Org-Id), invalid_document_date, invalid_date_range (`from` after `to`), or invalid_refund_status" }
         "403": { description: Not a member of this org, or no `payment.read` }
         "502": { description: authz_unavailable — org-service could not be asked }
     post:
@@ -183,7 +191,7 @@ paths:
       summary: One charge
       responses:
         "200":
-          description: ok
+          description: ok, with `invoice` and `refunds`
           content:
             application/json:
               schema:
@@ -229,6 +237,77 @@ paths:
         "404": { description: No such charge in this org }
         "409": { description: already_linked — the payment settles another invoice }
 
+  /payments/{ref}/refunds/{refund_id}:
+    parameters:
+      - name: ref
+        in: path
+        required: true
+        schema: { type: string }
+        description: The payment's id, short id, or idempotency key.
+      - name: refund_id
+        in: path
+        required: true
+        schema: { type: string }
+        description: The provider's refund id, e.g. `stripe:re_…`. Unique per organization.
+    put:
+      tags: [payments]
+      summary: Record a refund made at the provider
+      description: |
+        1.3.0. Needs `payment.refund_record`. **Nothing is refunded here**: this
+        service never moves money and never calls a provider. It writes down a
+        refund the provider already made, usually from the provider's connector
+        (stripe-service, from `charge.refunded`) calling as a service.
+
+        An upsert keyed by `refund_id`. The same body again writes nothing; a
+        changed status, amount, date or reason updates the refund. A `pending`
+        that arrives after the refund settled (`succeeded`, `failed`,
+        `canceled`) changes nothing. The decision is made on the payment's own
+        stream at the version read, so concurrent refunds never both count.
+
+        Only `succeeded` refunds count towards `refunded_cents`; they may not
+        come to more than the payment. The payment's own `status` stays
+        `succeeded`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount_cents, currency, status]
+              properties:
+                amount_cents: { type: integer, minimum: 1 }
+                currency: { type: string, minLength: 3, maxLength: 3, description: The payment's currency. }
+                status: { $ref: "#/components/schemas/RefundStatus" }
+                document_date:
+                  type: string
+                  format: date
+                  description: |
+                    The day of the refund, `YYYY-MM-DD` (workspace ADR 0010). Absent:
+                    today in UTC for a new refund, the date it already has for a
+                    known one. A future day is refused, and so is a day before the
+                    payment's.
+                reason: { type: string, maxLength: 500 }
+                provider:
+                  $ref: "#/components/schemas/Provider"
+                  description: |
+                    Who made the refund. Absent: the payment's provider when a
+                    service records it, `manual` otherwise. Only a service may name
+                    a provider other than `manual`.
+      responses:
+        "200":
+          description: The refund as recorded, and the payment with all its refunds (no `invoice`)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  refund: { $ref: "#/components/schemas/Refund" }
+                  payment: { $ref: "#/components/schemas/Payment" }
+        "400": { description: "Malformed body, a non-positive amount, currency_mismatch, date_before_payment, or a `document_date` that is not a day or is in the future" }
+        "403": { description: "No `payment.refund_record` (a read-only credential, a viewer), or a provider other than `manual` named by a caller that is not a service" }
+        "404": { description: No such charge in this org }
+        "409": { description: "not_refundable (the payment did not succeed), refund_exceeds_payment, refund_on_other_payment, or conflict (changed concurrently three times: retry)" }
+
 components:
   securitySchemes:
     bearer:
@@ -245,9 +324,29 @@ components:
       type: string
       enum: [manual, mock, stripe]
 
+    RefundStatus:
+      type: string
+      enum: [succeeded, pending, failed, canceled]
+      description: A refund's state at the provider. Only `succeeded` counts.
+
+    PaymentRefundStatus:
+      type: string
+      enum: [none, partially_refunded, refunded]
+
+    Refund:
+      type: object
+      required: [id, amount_cents, status, document_date, created_at]
+      properties:
+        id: { type: string, description: "The provider's refund id." }
+        amount_cents: { type: integer }
+        status: { $ref: "#/components/schemas/RefundStatus" }
+        document_date: { type: string, format: date }
+        reason: { type: [string, "null"] }
+        created_at: { type: integer, description: "When it was first recorded (epoch millis): audit." }
+
     Payment:
       type: object
-      required: [id, short_id, amount_cents, currency, status, provider, document_date]
+      required: [id, short_id, amount_cents, currency, status, provider, document_date, refunded_cents, refund_status]
       properties:
         id: { type: string }
         short_id: { type: string }
@@ -265,6 +364,12 @@ components:
         idempotency_key: { type: string }
         document_date: { type: string, format: date, description: "The business date: the day the money was collected." }
         created_at: { type: integer, description: "When it was recorded (epoch millis): audit." }
+        refunded_cents: { type: integer, description: "1.3.0: the sum of the payment's succeeded refunds; 0 when none." }
+        refund_status: { $ref: "#/components/schemas/PaymentRefundStatus" }
+        refunds:
+          type: array
+          description: "1.3.0: only in `GET /payments/{ref}` and the refund answer; oldest `document_date` first."
+          items: { $ref: "#/components/schemas/Refund" }
         invoice:
           description: |
             Only in `GET /payments/{ref}` and the link answer. `null` when the payment has no invoice;
@@ -283,7 +388,7 @@ components:
                 external_refs: { type: [array, "null"], items: { type: object } }
                 total_cents: { type: integer }
                 currency: { type: string }
-                payment_status: { type: [string, "null"], enum: [unpaid, partially_paid, paid, not_due, null] }
+                payment_status: { type: [string, "null"], enum: [unpaid, partially_paid, paid, partially_refunded, refunded, not_due, null], description: "`partially_refunded` and `refunded` from invoice-service 2.1." }
         invoice_unavailable: { type: boolean }
 
     ServiceManifest:

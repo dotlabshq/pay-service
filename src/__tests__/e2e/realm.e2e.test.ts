@@ -390,3 +390,34 @@ describe('8. who the events say wrote them', () => {
     }
   })
 })
+
+// ── 9 ─────────────────────────────────────────────────────────────────────────
+
+describe('9. a refund made at the provider is recorded on its payment (1.3.0)', () => {
+  it('stripe records it as itself; org-service answers payment.refund_record by role; the payment stays succeeded', async () => {
+    const svc = await auth('POST', '/service-token', { body: { client_id: 'stripe', client_secret: CLIENT_SECRETS.stripe } })
+    const made = await pay('POST', '/payments', { token: svc.body['token'], org: A.id, body: charge('evt_e2e_2', { provider: 'stripe', status: 'succeeded', provider_ref: 'pi_e2e_2' }) })
+    expect(made.status).toBe(201)
+    const id = made.body['payment']['id'] as string
+    const day = made.body['payment']['document_date'] as string
+
+    // carol is a viewer: the real org-service does not give her the new action
+    const refused = await pay('PUT', `/payments/${id}/refunds/manual-carol`, { token: P.carol.session, org: 'acme', body: { amount_cents: 100, currency: 'EUR', status: 'succeeded' } })
+    expect(refused.status).toBe(403)
+    expect(refused.body).toMatchObject({ error: 'forbidden', permission: 'payment.refund_record' })
+
+    const recorded = await pay('PUT', `/payments/${id}/refunds/stripe:re_e2e`, { token: svc.body['token'], org: A.id, body: { amount_cents: 1000, currency: 'EUR', status: 'succeeded', document_date: day, reason: 'requested_by_customer' } })
+    expect(recorded.status).toBe(200)
+    expect(recorded.body['payment']).toMatchObject({ status: 'succeeded', refunded_cents: 1000, refund_status: 'partially_refunded' })
+    // bob is a member: he records one made some other way, and reads both
+    expect((await pay('PUT', `/payments/${id}/refunds/manual-bob`, { token: P.bob.session, org: 'acme', body: { amount_cents: 1500, currency: 'EUR', status: 'succeeded' } })).status).toBe(200)
+    const got = await pay('GET', `/payments/evt_e2e_2`, { token: P.bob.session, org: 'acme' })
+    expect(got.body['payment']).toMatchObject({ status: 'succeeded', refunded_cents: 2500, refund_status: 'refunded' })
+    expect((got.body['payment']['refunds'] as Array<{ id: string }>).map((r) => r.id).sort()).toEqual(['manual-bob', 'stripe:re_e2e'])
+    expect((await pay('GET', '/payments?refund_status=refunded', { token: P.bob.session, org: 'acme' })).body['payments'].map((p: { id: string }) => p.id)).toEqual([id])
+
+    type Ev = { type: string; actor: string; payload: Record<string, unknown> }
+    const events = ((await rawFor(A.id).readAll({ limit: 10_000 })) as unknown as Ev[]).filter((e) => e.type === 'PaymentRefundRecorded')
+    expect(events.map((e) => [e.actor, e.payload['provider']])).toEqual([['service:stripe', 'stripe'], [`user:${P.bob.id}`, 'manual']])
+  })
+})

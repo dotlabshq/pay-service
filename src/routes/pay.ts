@@ -33,6 +33,16 @@ const Charge = z.object({
  */
 const LinkInvoice = z.object({ invoice_id: z.string().min(1) })
 
+/** A refund made at the provider (1.3.0). snake_case only: no caller ever spoke camelCase to this route. */
+const Refund = z.object({
+  amount_cents: z.number().int().positive(),
+  currency: z.string().length(3),
+  status: z.enum(['succeeded', 'pending', 'failed', 'canceled']),
+  document_date: documentDate(z),
+  reason: z.string().max(500).optional(),
+  provider: z.enum(['manual', 'mock', 'stripe']).optional(),
+})
+
 const OLD_NAMES: Record<string, string> = {
   customerId: 'customer_id', amountCents: 'amount_cents', invoiceId: 'invoice_id', idempotencyKey: 'idempotency_key',
   simulateFailure: 'simulate_failure', providerRef: 'provider_ref', failureReason: 'failure_reason',
@@ -99,14 +109,15 @@ export function payRouter(store: Store, orgBaseUrl: string, customersBaseUrl: st
   app.get('/payments', permit(org, 'payment.read'), async (c) => {
     const status = c.req.query('status'); const customer = c.req.query('customer_id') ?? c.req.query('customer')
     const invoice = c.req.query('invoice_id')
+    const refundStatus = c.req.query('refund_status')
     const from = c.req.query('from'); const to = c.req.query('to') // days; the store refuses what is not a window
     const limit = Math.max(Math.min(parseInt(c.req.query('limit') ?? '1000', 10) || 1000, 1000), 1)
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0', 10) || 0, 0)
-    const page = pageOf(await store.listPayments(orgOf(c), { limit: limit + 1, offset, ...(status ? { status } : {}), ...(customer ? { customer_id: customer } : {}), ...(invoice ? { invoice_id: invoice } : {}), ...(from !== undefined ? { from } : {}), ...(to !== undefined ? { to } : {}) }), limit, offset)
+    const page = pageOf(await store.listPayments(orgOf(c), { limit: limit + 1, offset, ...(status ? { status } : {}), ...(customer ? { customer_id: customer } : {}), ...(invoice ? { invoice_id: invoice } : {}), ...(refundStatus ? { refund_status: refundStatus } : {}), ...(from !== undefined ? { from } : {}), ...(to !== undefined ? { to } : {}) }), limit, offset)
     return c.json({ payments: page.rows, next_offset: page.next_offset })
   })
   app.get('/payments/:ref', permit(org, 'payment.read'), async (c) => {
-    const payment = await store.getPayment(orgOf(c), c.req.param('ref'))
+    const payment = await store.getPaymentWithRefunds(orgOf(c), c.req.param('ref'))
     if (!payment) return c.json({ error: 'not_found', message: 'Payment not found' }, 404)
     return c.json({ payment: await withInvoice(c, payment) })
   })
@@ -114,6 +125,28 @@ export function payRouter(store: Store, orgBaseUrl: string, customersBaseUrl: st
   app.patch('/payments/:ref/invoice', permit(org, 'payment.link_invoice'), snakeBody(LinkInvoice), async (c) => {
     const payment = await store.linkInvoice(orgOf(c), c.req.param('ref'), c.req.valid('json').invoice_id, auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ payment: await withInvoice(c, payment) })
+  })
+  /**
+   * Record a refund made at the provider (1.3.0): an upsert keyed by the provider's refund id, idempotent. This service
+   * moves no money and calls no provider; it writes down what the provider says it did. In practice the provider's
+   * connector (stripe-service, from `charge.refunded`) calls it as a service. A person may record a refund made some
+   * other way (`manual`), but cannot say a provider made it: like a charge's outcome, that is a service's to assert.
+   */
+  app.put('/payments/:ref/refunds/:refund_id', permit(org, 'payment.refund_record'), zValidator('json', Refund), async (c) => {
+    const body = c.req.valid('json')
+    const isService = c.get('principal').kind === 'service'
+    if (!isService && body.provider !== undefined && body.provider !== 'manual') {
+      return c.json({ error: 'forbidden', message: 'Only a service may record a refund its provider made; record it as manual' }, 403)
+    }
+    const result = await store.recordRefund(orgOf(c), c.req.param('ref'), c.req.param('refund_id'), {
+      amount_cents: body.amount_cents, currency: body.currency, status: body.status,
+      ...(body.document_date !== undefined ? { document_date: body.document_date } : {}),
+      ...(body.reason !== undefined ? { reason: body.reason } : {}),
+      ...(body.provider !== undefined ? { provider: body.provider } : {}),
+      // a service records what its provider did: the payment's own, unless it says otherwise
+      default_provider: isService ? 'payment' : 'manual',
+    }, auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    return c.json(result)
   })
   app.post('/payments', permit(org, 'payment.charge'), snakeBody(Charge), async (c) => {
     const body = c.req.valid('json')

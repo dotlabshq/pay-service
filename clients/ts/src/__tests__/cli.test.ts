@@ -64,4 +64,21 @@ describe('dtab payments', () => {
     const r = await run(['payments', 'charge', '--customer', 'c-1', '--amount', '1.999', '--key', 'k-3'])
     expect(r.exitCode).not.toBe(0); expect(r.stderr).toContain('sub-cent')
   })
+  it('ls --refund-status asks for it and shows what was refunded; get lists the refunds (1.3.0)', async () => {
+    let asked = ''
+    const REFUNDED = { ...PAID, refunded_cents: 2000, refund_status: 'partially_refunded' }
+    server.use(http.get(`${TEST_BASE}/payments`, ({ request }) => { asked = new URL(request.url).search; return HttpResponse.json({ payments: [REFUNDED] }) }))
+    const r = await run(['payments', 'ls', '--refund-status', 'partially_refunded'])
+    expect(r.exitCode).toBe(0)
+    expect(asked).toBe('?refund_status=partially_refunded')
+    expect(r.stdout).toContain('REFUNDED'); expect(r.stdout).toContain('20.00 USD')
+    mocks.mockGet('/payments/py1', { payment: { ...REFUNDED, refunds: [{ id: 'stripe:re_1', amount_cents: 2000, status: 'succeeded', document_date: '2026-03-06', reason: 'duplicate', created_at: 1 }] } })
+    const g = await run(['payments', 'get', 'py1'])
+    expect(g.exitCode).toBe(0)
+    expect(g.stdout).toContain('partially_refunded'); expect(g.stdout).toContain('stripe:re_1'); expect(g.stdout).toContain('duplicate')
+  })
+  it('has no command to record a refund: that is the provider connector\'s, as a service', () => {
+    const cmd = buildPayCommand({ http: createApiClient(() => 'tok', () => TEST_BASE) })
+    expect(cmd.commands.map((c) => c.name()).sort()).toEqual(['charge', 'get', 'ls'])
+  })
 })

@@ -1,7 +1,8 @@
-import { chargeBody, withAliases, type Payment, type PaymentFields, type ChargeInput } from './types.js'
+import { chargeBody, withAliases, type Payment, type PaymentFields, type ChargeInput, type PaymentRefund, type PaymentRefundStatus, type RecordRefundInput, type RecordRefundResult } from './types.js'
 
 export type {
-  Payment, PaymentFields, PaymentAliases, PaymentInvoice, PaymentWithInvoice, Provider, PaymentStatus, PaymentRow, ChargeInput, ChargeFields, ChargeFieldsDeprecated, DocumentDate,
+  Payment, PaymentFields, PaymentAliases, PaymentInvoice, PaymentWithInvoice, PaymentWithRefunds, Provider, PaymentStatus, PaymentRow, ChargeInput, ChargeFields, ChargeFieldsDeprecated, DocumentDate,
+  RefundStatus, PaymentRefundStatus, PaymentRefund, PaymentRefundRow, RecordRefundInput, RecordRefundResult,
 } from './types.js'
 
 export interface PayClientOptions {
@@ -29,6 +30,8 @@ export interface ListPaymentsOptions {
   from?: string
   /** Only payments dated this day or earlier (`document_date`, `YYYY-MM-DD`; 1.2.0). */
   to?: string
+  /** Only payments in this refund state (1.3.0). `none` includes every payment recorded before. */
+  refund_status?: PaymentRefundStatus
   limit?: number
   offset?: number
 }
@@ -125,6 +128,7 @@ export class PayClient {
     if (customer) q.set('customer', customer)
     if (opts.from !== undefined) q.set('from', opts.from)
     if (opts.to !== undefined) q.set('to', opts.to)
+    if (opts.refund_status) q.set('refund_status', opts.refund_status)
     if (opts.limit !== undefined) q.set('limit', String(opts.limit))
     if (opts.offset !== undefined) q.set('offset', String(opts.offset))
     const qs = q.toString()
@@ -140,6 +144,17 @@ export class PayClient {
    */
   async linkInvoice(ref: string, invoice_id: string): Promise<Payment> {
     return withAliases((await this.api<{ payment: PaymentFields }>('PATCH', `/payments/${encodeURIComponent(ref)}/invoice`, { invoice_id })).payment)
+  }
+  /**
+   * Record a refund made at the provider on a payment (1.3.0; permission `payment.refund_record`). An upsert keyed by
+   * `refund_id` (the provider's id, e.g. `stripe:re_…`): the same input again writes nothing, a changed status or amount
+   * updates it. pay-service never moves money and calls no provider: this says what the provider already did.
+   * Refused: `409 not_refundable` (the payment did not succeed), `409 refund_exceeds_payment`,
+   * `400 currency_mismatch`, `400 date_before_payment`.
+   */
+  async recordRefund(ref: string, refund_id: string, input: RecordRefundInput): Promise<RecordRefundResult> {
+    const res = await this.api<{ refund: PaymentRefund; payment: PaymentFields }>('PUT', `/payments/${encodeURIComponent(ref)}/refunds/${encodeURIComponent(refund_id)}`, input)
+    return { refund: res.refund, payment: withAliases(res.payment) }
   }
 }
 

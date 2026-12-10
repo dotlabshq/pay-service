@@ -54,9 +54,9 @@ export function makeServiceToken(name = 'svc'): string {
 /** What a role is allowed by this service's manifest, the way org-service would answer. */
 const BY_ROLE: Record<string, string[]> = {
   viewer: ['payment.read'],
-  member: ['payment.read', 'payment.charge', 'payment.link_invoice'],
-  admin: ['payment.read', 'payment.charge', 'payment.link_invoice'],
-  owner: ['payment.read', 'payment.charge', 'payment.link_invoice'],
+  member: ['payment.read', 'payment.charge', 'payment.link_invoice', 'payment.refund_record'],
+  admin: ['payment.read', 'payment.charge', 'payment.link_invoice', 'payment.refund_record'],
+  owner: ['payment.read', 'payment.charge', 'payment.link_invoice', 'payment.refund_record'],
 }
 
 export interface FakeOrgOptions {
@@ -162,6 +162,7 @@ export async function makeTestApp(fb: TestFoldBase, orgId: string, o: { permissi
     get: (path: string, o?: Parameters<typeof req>[3]) => req('GET', path, undefined, o),
     post: (path: string, body: unknown, o?: Parameters<typeof req>[3]) => req('POST', path, body, o),
     patch: (path: string, body: unknown, o?: Parameters<typeof req>[3]) => req('PATCH', path, body, o),
+    put: (path: string, body: unknown, o?: Parameters<typeof req>[3]) => req('PUT', path, body, o),
     del: (path: string, o?: Parameters<typeof req>[3]) => req('DELETE', path, undefined, o),
     unauth: (path: string) => app.fetch(new Request(`http://localhost${path}`, { method: 'GET' })),
   }

@@ -62,7 +62,7 @@ export function createApp(fb: FoldBase, orgBaseUrl: string, customersBaseUrl: st
         // Moves only when the HTTP surface breaks callers, not every release.
         api_version: '1.0',
         openapi_url: '/openapi.yaml',
-        capabilities: ['charges', 'idempotency', 'providers', 'org-scoped'],
+        capabilities: ['charges', 'idempotency', 'providers', 'org-scoped', 'refunds'],
       }),
     )
 

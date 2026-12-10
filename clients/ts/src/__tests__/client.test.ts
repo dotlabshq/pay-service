@@ -105,4 +105,24 @@ describe('PayClient', () => {
     const f = fake(409, { error: 'already_linked', message: 'linked' })
     await expect(createPayClient({ base_url: 'http://pay.test', fetch: f.fetch }).linkInvoice('p-1', 'inv-2')).rejects.toMatchObject({ status: 409, code: 'already_linked' })
   })
+
+  it('recordRefund PUTs the refund under its provider id and returns the refund and the payment with its aliases (1.3.0)', async () => {
+    const refund = { id: 'stripe:re_1', amount_cents: 2000, status: 'succeeded', document_date: '2026-03-06', reason: null, created_at: 9 }
+    const f = fake(200, { refund, payment: { ...ROW, refunded_cents: 2000, refund_status: 'partially_refunded', refunds: [refund] } })
+    const pay = createPayClient({ base_url: 'http://pay.test', fetch: f.fetch })
+    const res = await pay.recordRefund('p 1', 'stripe:re_1', { amount_cents: 2000, currency: 'USD', status: 'succeeded', document_date: '2026-03-06' })
+    expect(f.seen[0]).toMatchObject({ url: 'http://pay.test/payments/p%201/refunds/stripe%3Are_1', method: 'PUT', body: { amount_cents: 2000, currency: 'USD', status: 'succeeded', document_date: '2026-03-06' } })
+    expect(res.refund).toEqual(refund)
+    expect(res.payment).toMatchObject({ refunded_cents: 2000, refund_status: 'partially_refunded', refunds: [refund], status: 'succeeded' })
+    expect(res.payment.amountCents).toBe(5000)
+    const g = fake(200, { payments: [] })
+    await createPayClient({ base_url: 'http://pay.test', fetch: g.fetch }).list({ refund_status: 'refunded' })
+    expect(g.seen[0]!.url).toBe('http://pay.test/payments?refund_status=refunded')
+  })
+
+  it('a refusal of a refund is a PayError with its code', async () => {
+    const f = fake(409, { error: 'refund_exceeds_payment', message: 'too much' })
+    await expect(createPayClient({ base_url: 'http://pay.test', fetch: f.fetch }).recordRefund('p-1', 'r-1', { amount_cents: 1, currency: 'USD', status: 'succeeded' }))
+      .rejects.toMatchObject({ status: 409, code: 'refund_exceeds_payment' })
+  })
 })

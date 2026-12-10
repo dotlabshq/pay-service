@@ -60,10 +60,11 @@ All routes require `Authorization: Bearer <realm token or bwt_ API token>` +
 
 | Method | Path (under `/api`) | Permission | |
 |---|---|---|---|
-| `GET` | `/payments` | `payment.read` | list, newest `document_date` first (`?from`, `?to`, `?status`, `?customer_id` or `?customer`, `?invoice_id`, `?limit`, `?offset`) |
-| `GET` | `/payments/:ref` | `payment.read` | one payment (id / short_id / idempotency_key), with its `invoice` embedded (1.1.0) |
+| `GET` | `/payments` | `payment.read` | list, newest `document_date` first (`?from`, `?to`, `?status`, `?refund_status`, `?customer_id` or `?customer`, `?invoice_id`, `?limit`, `?offset`) |
+| `GET` | `/payments/:ref` | `payment.read` | one payment (id / short_id / idempotency_key), with its `invoice` embedded (1.1.0) and its `refunds` (1.3.0) |
 | `POST` | `/payments` | `payment.charge` | charge a customer (resolves the customer, idempotent; optional `document_date`) |
 | `PATCH` | `/payments/:ref/invoice` | `payment.link_invoice` | say which invoice a payment settles: once, idempotent, 409 `already_linked` (1.1.0) |
+| `PUT` | `/payments/:ref/refunds/:refund_id` | `payment.refund_record` | record a refund made at the provider: an idempotent upsert by refund id (1.3.0) |
 | `GET` | `/.well-known/service` · `/openapi.yaml` | none | as every service |
 
 ## Who may (workspace ADR 0004)
@@ -79,7 +80,7 @@ proves who is calling and `requireOrg` (from `@baseworks/org`) resolves
   anything: closed, not open. If org-service cannot be asked the answer is
   `502 authz_unavailable`, never yes.
 - The manifest's actions: `payment.read` (min role `viewer`, access `read`),
-  `payment.charge` and `payment.link_invoice` (min role `member`, access `write`). A read-only credential
+  `payment.charge`, `payment.link_invoice` and `payment.refund_record` (min role `member`, access `write`). A read-only credential
   (a read API token, a read agent, a read organization key) can read and never
   charge; org-service answers for the credential, not only for the role.
 - A permission answer is remembered for `PAY_PERMISSION_CACHE_SECONDS` (15)
@@ -113,6 +114,52 @@ invoice-service before 1.1.0, `display_number` and `document_date` before 2.0. I
 payment still answers, with `invoice: { id }` and `invoice_unavailable: true`.
 The list does not embed invoices; filter it with `?invoice_id=`.
 
+## Refunds (1.3.0)
+
+**This service never moves money and never calls a provider.** A refund is made at
+the provider (in Stripe's dashboard or API); pay-service only writes down that it
+happened, the way it writes down a charge collected elsewhere. In practice the
+provider's connector records it as a service: stripe-service 1.6.0 calls this
+route from `charge.refunded`.
+
+`PUT /payments/:ref/refunds/:refund_id` with `{ amount_cents, currency, status:
+'succeeded' | 'pending' | 'failed' | 'canceled', document_date?, reason?, provider? }`:
+
+- an **upsert keyed by `refund_id`**, the provider's id (`stripe:re_…`), unique per
+  organization. The same body again writes nothing; a changed status, amount, date
+  or reason is a new `PaymentRefundRecorded` event on the same refund. A `pending`
+  arriving after the refund settled (`succeeded`, `failed`, `canceled`) is late news
+  and changes nothing, so webhooks out of order cannot undo a refund. A succeeded
+  refund that later fails at the provider stops counting.
+- decided on the **payment stream**: its refunds are folded from its own events and
+  the new one is appended at the version read, so two concurrent refunds can never
+  both count against the same amount (the loser reads again and decides again).
+- **refused**: `404 not_found`; `409 not_refundable` (only a `succeeded` payment);
+  `409 refund_exceeds_payment` (succeeded refunds would come to more than the
+  payment); `409 refund_on_other_payment` (that refund id is recorded on another
+  payment); `400 currency_mismatch`; `400 date_before_payment`; and core's date
+  refusals (a future day, not a day).
+- `document_date` (workspace ADR 0010): absent is today in UTC for a new refund
+  and the date it already has for a known one; never before the payment's.
+- `provider`: absent, a service's refund is its payment's provider's, a person's is
+  `manual`. A person may record a refund made some other way (a bank transfer back),
+  never say a provider made one: like a charge's outcome, that is a service's to assert
+  (403 `forbidden`).
+
+Every payment answers `refunded_cents` (the sum of its `succeeded` refunds) and
+`refund_status` (`none`, `partially_refunded`, `refunded`). **Its own `status` stays
+`succeeded`**: the money was collected, and some or all of it was given back
+afterwards. `GET /payments/:ref` adds `refunds: [{ id, amount_cents, status,
+document_date, reason, created_at }]`, oldest date first; lists carry the two totals
+only and filter with `?refund_status=` (`none` includes every payment recorded
+before 1.3.0). The read model gains `refunded_cents` and `refund_status` on
+`read_payments` and the table `read_payment_refunds` at boot; no rebuild.
+
+Billing does nothing automatically with a refund, and there is no credit note yet.
+
+> **No rollback below 1.3.0 once a `PaymentRefundRecorded` event is written.** An
+> older service does not fold it: the payment would read as never refunded.
+
 ## An outcome is asserted by whoever collected it
 
 `status`, `provider_ref` and `failure_reason` say that money already changed hands
@@ -126,7 +173,7 @@ them and the service refuses them.
 The wire, the code and the stored event payloads are snake_case (workspace ADR
 0003): `customer_id`, `amount_cents`, `invoice_id`, `idempotency_key`,
 `simulate_failure`, `provider_ref`, `failure_reason`, `short_id`, `document_date`,
-`created_at`.
+`created_at`, `refunded_cents`, `refund_status`, `refund_id`.
 Answers are snake_case only. Requests are still **read in their old camelCase
 spelling** (`customerId`, `amountCents`, …) so a caller that has not moved keeps
 working; the snake_case name wins when both are sent. `GET /payments` filters by
@@ -189,5 +236,6 @@ organization key and a service calling pay through the real exchange.
 
 ## Deferred
 
-Refunds / partial refunds, async provider webhooks (a `pending` state), saved payment
-methods, real gateway adapters. None change the model above.
+Credit notes for refunds, refunds that billing acts on, async provider webhooks for
+charges (a `pending` charge), saved payment methods, real gateway adapters. None
+change the model above.

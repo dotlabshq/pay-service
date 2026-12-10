@@ -34,6 +34,9 @@ export const PAY_ACTIONS = {
   'payment.charge': { min_role: 'member', access: 'write' },
   // Saying which invoice a payment settles, when it was recorded before the invoice was known. Once.
   'payment.link_invoice': { min_role: 'member', access: 'write' },
+  // Recording a refund made at the provider (1.3.0). Idempotent by refund id, but it writes. The provider's connector
+  // calls it as a service; a person may record one made some other way (`manual`).
+  'payment.refund_record': { min_role: 'member', access: 'write' },
 } as const
 
 export type PayAction = keyof typeof PAY_ACTIONS

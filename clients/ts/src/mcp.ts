@@ -9,8 +9,9 @@
  *   // ctx.clients.pay is a PayClient built from the realm token
  *
  * Not offered, on purpose: the outcome fields of a charge (`status`, `provider_ref`,
- * `failure_reason`: only a realm service that ran the provider may say what happened) and the
- * `simulate_failure` test hook.
+ * `failure_reason`: only a realm service that ran the provider may say what happened), the
+ * `simulate_failure` test hook, and recording a refund (1.3.0): that is the provider's connector's
+ * to say, from what the provider did. The tools show refunds; they never record one.
  */
 import { z } from 'zod'
 import { documentDate, documentDateRange, DOCUMENT_DATE_FROM_DESCRIPTION, DOCUMENT_DATE_TO_DESCRIPTION } from '@baseworks/core/document-date'
@@ -31,19 +32,20 @@ export function payTools(): McpTool<PayMcpClients>[] {
       name: 'pay_list',
       title: 'List payments',
       description:
-        'Lists the payments the organization has recorded (money collected from customers), newest `document_date` (the day the money was collected) first, with their date, amount, currency, status (`succeeded` or `failed`), provider and the customer they came from. ' +
-        'Narrow with `from` / `to` (payment dates `YYYY-MM-DD`, both included; send the days the user means), `status` or `customer_id` (a customer\'s id, short id or external id as the customer directory knows it). Amounts are integer cents: 5000 is 50.00. ' +
+        'Lists the payments the organization has recorded (money collected from customers), newest `document_date` (the day the money was collected) first, with their date, amount, currency, status (`succeeded` or `failed`), provider, the customer they came from, and what was refunded: `refunded_cents` (succeeded refunds made at the provider) and `refund_status` (`none`, `partially_refunded`, `refunded`). A refunded payment still has status `succeeded`: the money was collected and given back afterwards. ' +
+        'Narrow with `from` / `to` (payment dates `YYYY-MM-DD`, both included; send the days the user means), `status`, `refund_status` or `customer_id` (a customer\'s id, short id or external id as the customer directory knows it). Amounts are integer cents: 5000 is 50.00. ' +
         `Returns \`{ payments, next }\`. ${PAGED} Use pay_get when you know the one you want. Read only.`,
       input: z.object(withPaging(z, {
         from: documentDateRange(z).from.describe(DOCUMENT_DATE_FROM_DESCRIPTION),
         to: documentDateRange(z).to.describe(DOCUMENT_DATE_TO_DESCRIPTION),
         status: z.enum(['succeeded', 'failed']).optional().describe('Only payments with this outcome.'),
+        refund_status: z.enum(['none', 'partially_refunded', 'refunded']).optional().describe('Only payments with nothing, part or all of it refunded.'),
         customer_id: z.string().min(1).optional().describe('Only payments from this customer.'),
       })),
       access: 'read',
       permission: 'payment.read',
-      run: async (ctx: { clients: PayMcpClients }, a: { from?: string; to?: string; status?: string; customer_id?: string; limit?: number; cursor?: string }) => {
-        const res = await ctx.clients.pay.listPage({ ...pageArgs(a), ...(a.from !== undefined ? { from: a.from } : {}), ...(a.to !== undefined ? { to: a.to } : {}), ...(a.status ? { status: a.status } : {}), ...(a.customer_id ? { customer_id: a.customer_id } : {}) })
+      run: async (ctx: { clients: PayMcpClients }, a: { from?: string; to?: string; status?: string; refund_status?: 'none' | 'partially_refunded' | 'refunded'; customer_id?: string; limit?: number; cursor?: string }) => {
+        const res = await ctx.clients.pay.listPage({ ...pageArgs(a), ...(a.from !== undefined ? { from: a.from } : {}), ...(a.to !== undefined ? { to: a.to } : {}), ...(a.status ? { status: a.status } : {}), ...(a.refund_status ? { refund_status: a.refund_status } : {}), ...(a.customer_id ? { customer_id: a.customer_id } : {}) })
         return { payments: res.payments, next: nextOf(res.next_offset) }
       },
     }),
@@ -52,7 +54,7 @@ export function payTools(): McpTool<PayMcpClients>[] {
       name: 'pay_get',
       title: 'Get one payment',
       description:
-        'Returns one payment in full: `document_date` (the day the money was collected), customer (id and the name as it was when charged), `amount_cents`, `currency`, `status`, `failure_reason` when it failed, `provider`, the provider\'s own `provider_ref`, the `invoice_id` it settles if any, and its `idempotency_key`. ' +
+        'Returns one payment in full: `document_date` (the day the money was collected), customer (id and the name as it was when charged), `amount_cents`, `currency`, `status`, `failure_reason` when it failed, `provider`, the provider\'s own `provider_ref`, the `invoice_id` it settles if any, its `idempotency_key`, and its refunds: `refunded_cents`, `refund_status` and `refunds` (each with its provider id, `amount_cents`, `status` (`succeeded`, `pending`, `failed`, `canceled`; only succeeded ones count), `document_date` and `reason`). Refunds are made at the provider and only recorded here. ' +
         '`ref` is the payment\'s id, its short id, or the idempotency key it was charged with. Fails with `not_found` if there is no such payment. Read only.',
       input: z.object({ ref: z.string().min(1).describe('The payment\'s id, short id or idempotency key.') }),
       access: 'read',

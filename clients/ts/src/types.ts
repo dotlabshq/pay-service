@@ -1,6 +1,6 @@
 import type { DocumentDate } from '@baseworks/core/document-date'
-import type { Provider, PaymentStatus } from './events.js'
-export type { Provider, PaymentStatus } from './events.js'
+import type { Provider, PaymentStatus, RefundStatus, PaymentRefundStatus } from './events.js'
+export type { Provider, PaymentStatus, RefundStatus, PaymentRefundStatus } from './events.js'
 export type { DocumentDate } from '@baseworks/core/document-date'
 
 // ── read-model row (snake_case) ───────────────────────────────────────────────
@@ -19,7 +19,26 @@ export interface PaymentRow {
   idempotency_key: string
   /** NULL for a payment recorded before 1.2.0. */
   document_date: string | null
+  /** NULL for a payment no refund was ever recorded on before 1.3.0's first one: read as 0. */
+  refunded_cents: number | null
+  /** NULL as above: read as `none`. */
+  refund_status: PaymentRefundStatus | null
   created_at: number
+}
+
+/** A row of `read_payment_refunds` (1.3.0): one per refund, keyed by a hash of the provider's refund id. */
+export interface PaymentRefundRow {
+  id: string
+  payment_id: string
+  refund_id: string
+  amount_cents: number
+  currency: string
+  status: RefundStatus
+  document_date: string
+  reason: string
+  provider: Provider
+  created_at: number
+  updated_at: number
 }
 
 // ── REST DTO (snake_case, like the row) ───────────────────────────────────────
@@ -44,8 +63,54 @@ export interface PaymentFields {
    * and ordered by it. For a payment recorded before 1.2.0 it is the UTC day of `created_at`.
    */
   document_date: string
+  /**
+   * The sum of the payment's `succeeded` refunds, in cents (1.3.0). 0 for a payment with none, and for every payment
+   * recorded before. pay only records refunds made at the provider: it never moves money.
+   */
+  refunded_cents: number
+  /**
+   * `none`, `partially_refunded` (some, less than the amount) or `refunded` (all of it) (1.3.0). The payment's own
+   * `status` stays `succeeded`: the money was collected, and some or all of it was given back afterwards.
+   */
+  refund_status: PaymentRefundStatus
   /** When it was recorded (epoch millis): audit, and the order inside one day. */
   created_at: number
+}
+
+/** A refund of a payment, as `GET /payments/:ref` answers it in `refunds` (1.3.0), oldest `document_date` first. */
+export interface PaymentRefund {
+  /** The provider's refund id, e.g. `stripe:re_…`: the key it is recorded under. */
+  id: string
+  amount_cents: number
+  status: RefundStatus
+  /** The day of the refund, `YYYY-MM-DD`; never before the payment's own. */
+  document_date: string
+  reason: string | null
+  /** When it was first recorded (epoch millis): audit. */
+  created_at: number
+}
+
+/** What `PUT /payments/:ref/refunds/:refund_id` takes (1.3.0; permission `payment.refund_record`). */
+export interface RecordRefundInput {
+  /** Integer cents, greater than zero. */
+  amount_cents: number
+  /** The payment's currency; another is refused (`400 currency_mismatch`). */
+  currency: string
+  status: RefundStatus
+  /**
+   * The day of the refund, `YYYY-MM-DD`. Absent: today in UTC for a new refund, the date it already has for a known
+   * one. A future day is refused, and so is a day before the payment's (`400 date_before_payment`).
+   */
+  document_date?: DocumentDate | string
+  reason?: string
+  /** Who made the refund. Absent: the payment's provider when a service records it, `manual` otherwise. */
+  provider?: Provider
+}
+
+/** What `PUT /payments/:ref/refunds/:refund_id` answers: the refund as recorded, and the payment with all its refunds. */
+export interface RecordRefundResult {
+  refund: PaymentRefund
+  payment: Payment
 }
 
 /** The camelCase names a payment had before 0.3.0. Read the snake_case ones. */
@@ -85,7 +150,8 @@ export interface PaymentInvoice {
   external_refs: Array<{ system: string; id: string; number?: string; url?: string; pdf_url?: string; account_id?: string; livemode?: boolean }> | null
   total_cents: number
   currency: string
-  payment_status: 'unpaid' | 'partially_paid' | 'paid' | 'not_due' | null
+  /** `partially_refunded` and `refunded` come from invoice-service 2.1 (a paid invoice whose payment was given back). */
+  payment_status: 'unpaid' | 'partially_paid' | 'paid' | 'partially_refunded' | 'refunded' | 'not_due' | null
 }
 
 /** What `GET /payments/:ref` adds (1.1.0): the invoice, or `{ id }` and `invoice_unavailable` when invoice-service could not answer. */
@@ -94,7 +160,12 @@ export interface PaymentWithInvoice {
   invoice_unavailable?: boolean
 }
 
-export type Payment = PaymentFields & PaymentAliases & PaymentWithInvoice
+/** What `GET /payments/:ref` adds (1.3.0): every refund recorded on the payment. Lists do not carry it. */
+export interface PaymentWithRefunds {
+  refunds?: PaymentRefund[]
+}
+
+export type Payment = PaymentFields & PaymentAliases & PaymentWithInvoice & PaymentWithRefunds
 
 export interface ChargeFields {
   /** Customer ref (id / short_id / external_id) — resolved via customers-service. */

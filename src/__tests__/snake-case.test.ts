@@ -88,7 +88,7 @@ describe('the wire', () => {
     const made = await json<{ payment: Record<string, any> }>(await app.post('/api/payments', { customer_id: 'cus-1', amount_cents: 700, currency: 'USD', idempotency_key: 'k-w' }))
     expect(Object.keys(made.payment).sort()).toEqual([
       'amount_cents', 'created_at', 'currency', 'customer_id', 'customer_name', 'document_date', 'failure_reason', 'id', 'idempotency_key',
-      'invoice_id', 'provider', 'provider_ref', 'short_id', 'status',
+      'invoice_id', 'provider', 'provider_ref', 'refund_status', 'refunded_cents', 'short_id', 'status',
     ])
   })
 

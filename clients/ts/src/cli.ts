@@ -7,7 +7,9 @@ import type { ApiClient } from '@baseworks/cli/client'
  * The `payments` command group for pay-service:
  *
  *   program.addCommand(buildPayCommand({ http, cliName: 'dtab' }))
- *   → dtab payments charge (--document-date) | ls (--from --to) | get
+ *   → dtab payments charge (--document-date) | ls (--from --to --refund-status) | get
+ *
+ * Refunds are shown, never recorded here: the provider's connector records them as a service.
  *
  * `http` carries the identity token and must send the active org (X-Org-Id).
  */
@@ -34,14 +36,17 @@ type PayRow = {
   amount_cents: number; currency: string; provider: string; status: string
   invoice_id: string | null; provider_ref: string; failure_reason: string | null; idempotency_key: string
   document_date: string
+  refunded_cents?: number; refund_status?: string
+  refunds?: Array<{ id: string; amount_cents: number; status: string; document_date: string; reason: string | null }>
 }
 
 export function buildPayCommand(deps: PayCliDeps): Command {
   const { http } = deps
   const cli = deps.cliName ?? 'cli'
-  const list = async (opts: { output: string; status?: string; customer?: string; from?: string; to?: string }) => {
+  const list = async (opts: { output: string; status?: string; customer?: string; from?: string; to?: string; refundStatus?: string }) => {
     const q = new URLSearchParams()
     if (opts.status) q.set('status', opts.status)
+    if (opts.refundStatus) q.set('refund_status', opts.refundStatus)
     if (opts.customer) q.set('customer', opts.customer)
     if (opts.from !== undefined) q.set('from', opts.from)
     if (opts.to !== undefined) q.set('to', opts.to)
@@ -55,6 +60,8 @@ export function buildPayCommand(deps: PayCliDeps): Command {
         { key: 'amount_cents', label: 'AMOUNT', fmt: (v, r) => fmtMoney(v as number, (r as PayRow).currency) },
         { key: 'provider', label: 'PROVIDER' },
         { key: 'status', label: 'STATUS' },
+        { key: 'refunded_cents', label: 'REFUNDED', fmt: (v, r) => (v ? fmtMoney(v as number, (r as PayRow).currency) : '—') },
+        { key: 'refund_status', label: 'REFUND', wide: true, fmt: (v) => (v as string) ?? 'none' },
         { key: 'invoice_id', label: 'INVOICE', fmt: (v) => (v as string) ?? '—' },
         { key: 'id', label: 'FULL ID', wide: true },
       ] as ColDef<PayRow>[], { wide, emptyHint: `No payments yet.  Run: ${cli} payments charge --customer <ref> --amount 50.00 --key <id>` })
@@ -69,8 +76,9 @@ export function buildPayCommand(deps: PayCliDeps): Command {
     .option(...outputOption()).option('--status <status>', 'succeeded | failed')
     .action(list)
   cmd.addCommand(new Command('ls').option(...outputOption()).option('--status <status>').option('--customer <ref>')
-    .option('--from <date>', 'Payment date on or after, YYYY-MM-DD').option('--to <date>', 'Payment date on or before, YYYY-MM-DD').description('List payments')
-    .action(function (this: Command) { const s = this.opts() as { output?: string; status?: string; customer?: string; from?: string; to?: string }; const p = (this.parent?.opts() ?? {}) as { output?: string; status?: string; customer?: string }; return list({ output: s.output && s.output !== 'table' ? s.output : p.output ?? 'table', status: s.status ?? p.status, customer: s.customer ?? p.customer, from: s.from, to: s.to }) }))
+    .option('--from <date>', 'Payment date on or after, YYYY-MM-DD').option('--to <date>', 'Payment date on or before, YYYY-MM-DD')
+    .option('--refund-status <state>', 'none | partially_refunded | refunded').description('List payments')
+    .action(function (this: Command) { const s = this.opts() as { output?: string; status?: string; customer?: string; from?: string; to?: string; refundStatus?: string }; const p = (this.parent?.opts() ?? {}) as { output?: string; status?: string; customer?: string }; return list({ output: s.output && s.output !== 'table' ? s.output : p.output ?? 'table', status: s.status ?? p.status, customer: s.customer ?? p.customer, from: s.from, to: s.to, refundStatus: s.refundStatus }) }))
   cmd.addCommand(new Command('charge').description('Charge a customer (idempotent by --key)')
     .requiredOption('--customer <ref>', 'Customer id / short_id / external_id')
     .requiredOption('--amount <amount>', 'Amount, e.g. 50.00')
@@ -98,11 +106,23 @@ export function buildPayCommand(deps: PayCliDeps): Command {
     .action(async (ref: string, o: { output: string }) => {
       const res = await http.get<{ payment: PayRow }>(`/payments/${ref}`).catch(die)
       const p = res.payment
-      printOutput(p as unknown as Record<string, unknown>, o.output, () => kv([
-        ['id', p.short_id], ['date', p.document_date ?? '—'], ['customer', p.customer_name ?? p.customer_id], ['amount', fmtMoney(p.amount_cents, p.currency)],
-        ['provider', p.provider], ['status', p.status], ['invoice', p.invoice_id ?? '—'],
-        ['provider_ref', p.provider_ref], ['key', p.idempotency_key], ['full_id', p.id],
-      ]), 'id')
+      printOutput(p as unknown as Record<string, unknown>, o.output, () => {
+        kv([
+          ['id', p.short_id], ['date', p.document_date ?? '—'], ['customer', p.customer_name ?? p.customer_id], ['amount', fmtMoney(p.amount_cents, p.currency)],
+          ['provider', p.provider], ['status', p.status],
+          ['refunded', `${fmtMoney(p.refunded_cents ?? 0, p.currency)} (${p.refund_status ?? 'none'})`], ['invoice', p.invoice_id ?? '—'],
+          ['provider_ref', p.provider_ref], ['key', p.idempotency_key], ['full_id', p.id],
+        ])
+        if (p.refunds?.length) {
+          table(p.refunds, [
+            { key: 'id', label: 'REFUND' },
+            { key: 'document_date', label: 'DATE' },
+            { key: 'amount_cents', label: 'AMOUNT', fmt: (v) => fmtMoney(v as number, p.currency) },
+            { key: 'status', label: 'STATUS' },
+            { key: 'reason', label: 'REASON', fmt: (v) => (v as string) ?? '—' },
+          ] as ColDef<NonNullable<PayRow['refunds']>[number]>[], {})
+        }
+      }, 'id')
     }))
   return cmd
 }

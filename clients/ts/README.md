@@ -43,7 +43,22 @@ await pay.list({ invoice_id: 'inv_123' })
 
 // payment recorded before its invoice was known: say which one, once (permission payment.link_invoice)
 await pay.linkInvoice(payment.id, 'inv_123')   // same invoice again: no-op; another: PayError 409 already_linked
+
+// a refund the provider made, recorded on its payment (1.3.0; permission payment.refund_record) — the provider's
+// connector does this as a service. Idempotent by refund id; a changed status or amount updates it.
+const { refund, payment: p } = await pay.recordRefund(payment.id, 'stripe:re_123', { amount_cents: 2000, currency: 'EUR', status: 'succeeded' })
+p.refunded_cents; p.refund_status   // 2000, 'partially_refunded'; p.status stays 'succeeded'
+await pay.list({ refund_status: 'refunded' })   // 'none' includes every payment from before 1.3.0
 ```
+
+**Refunds (1.3.0).** pay-service never moves money and calls no provider: a refund is
+made at the provider and only recorded here. A payment answers `refunded_cents` (the
+sum of its `succeeded` refunds) and `refund_status` (`none`, `partially_refunded`,
+`refunded`); `get()` adds `refunds`. Its own `status` stays `succeeded`. Refused:
+`409 not_refundable` (the payment did not succeed), `409 refund_exceeds_payment`,
+`409 refund_on_other_payment`, `400 currency_mismatch`, `400 date_before_payment`.
+A person may record only a `manual` refund. A service older than 1.3.0 answers
+`recordRefund()` with 404 and ignores `refund_status`: deploy it first.
 
 Every payment has a `document_date` (`YYYY-MM-DD`, 1.2.0). Absent on a charge it
 is today in **UTC**, which is still yesterday in Türkiye between 00:00 and 03:00:
@@ -53,7 +68,7 @@ day of `created_at`. A service older than 1.2.0 ignores `document_date`, `from`
 and `to`: deploy it first.
 
 What a caller may do is decided by org-service: `payment.read` to list and get,
-`payment.charge` to charge. Errors throw `PayError` (`.status`, `.code`):
+`payment.charge` to charge, `payment.link_invoice` to link, `payment.refund_record` to record a refund. Errors throw `PayError` (`.status`, `.code`):
 `400 bad_amount`, `403 forbidden` (no permission; a read-only credential cannot
 charge; `status`, `provider_ref` and `failure_reason` are a service's alone),
 `404 customer_not_found`, `409 already_linked`, `502 authz_unavailable`. A declined charge is **not**
@@ -81,7 +96,8 @@ spelling is sent to the service as snake_case. The CLI and the GraphQL
 import { buildPayCommand } from '@baseworks/pay/cli'
 
 program.addCommand(buildPayCommand({ http, cliName: 'dtab' }))
-// dtab payments | pay   ls (--status --customer --from --to) · charge · get
+// dtab payments | pay   ls (--status --customer --from --to --refund-status) · charge · get
+//   lists show what was refunded; get lists the refunds. No command records one: the provider's connector does.
 //   dtab payments charge --customer <ref> --amount 50.00 --key <id> [--document-date YYYY-MM-DD] [--provider mock] [--invoice <ref>] [--fail]
 ```
 
@@ -99,14 +115,15 @@ composeTools(payTools())   // ctx.clients.pay must be a PayClient built from the
 
 | Tool | Access | Permission | |
 |---|---|---|---|
-| `pay_list` | read | `payment.read` | payments, by `from` / `to` / `status` / `customer_id` |
-| `pay_get` | read | `payment.read` | one payment by id, short id or idempotency key |
+| `pay_list` | read | `payment.read` | payments, by `from` / `to` / `status` / `refund_status` / `customer_id`; with `refunded_cents` and `refund_status` |
+| `pay_get` | read | `payment.read` | one payment by id, short id or idempotency key, with its `refunds` |
 | `pay_charge` | write | `payment.charge` | record money collected (`manual`, optional `document_date`) or try a flow (`mock`) |
 
 The list tools are paged: `limit` (default 100, max 500) and `cursor` in, `next` out (null when there is nothing more).
 
 Not offered on purpose: the outcome fields of a charge (`status`, `provider_ref`,
-`failure_reason`: a service's alone) and `simulate_failure`. `@baseworks/mcp` is
+`failure_reason`: a service's alone), `simulate_failure`, and recording a refund (the
+provider's connector's, as a service). `@baseworks/mcp` is
 a dependency; `@modelcontextprotocol/sdk` is an optional peer.
 
 ## Service integration

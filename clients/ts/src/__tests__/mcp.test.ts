@@ -65,6 +65,15 @@ describe('the tool set', () => {
     const shape = JSON.stringify(Object.keys(payTools()[2]!.input.shape))
     expect(shape).not.toMatch(/status|provider_ref|failure_reason|simulate/)
   })
+
+  it('shows refunds and offers no tool to record one (1.3.0)', () => {
+    const [list, get] = payTools()
+    expect(payTools().map((t) => t.name).filter((n) => /refund/.test(n))).toEqual([])
+    expect(list!.description).toMatch(/refunded_cents/)
+    expect(list!.description).toMatch(/still has status `succeeded`/)
+    expect(get!.description).toMatch(/`refunds`/)
+    expect(Object.keys(list!.input.shape)).toContain('refund_status')
+  })
 })
 
 describe('through a real MCP client', () => {
@@ -83,6 +92,10 @@ describe('through a real MCP client', () => {
     calls.length = 0
     await c.callTool({ name: 'pay_list', arguments: {} })
     expect(calls).toEqual([['listPage', { limit: 100, offset: 0 }]])
+    calls.length = 0
+    await c.callTool({ name: 'pay_list', arguments: { refund_status: 'refunded' } })
+    expect(calls).toEqual([['listPage', { limit: 100, offset: 0, refund_status: 'refunded' }]])
+    expect(await refused(c, 'pay_list', { refund_status: 'all' })).toBeTruthy()
   })
 
   it('document dates: charge sends the day and refuses a future or impossible one; list passes the window on', async () => {

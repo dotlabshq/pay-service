@@ -247,8 +247,11 @@ paths:
       - name: refund_id
         in: path
         required: true
-        schema: { type: string }
-        description: The provider's refund id, e.g. `stripe:re_…`. Unique per organization.
+        schema: { type: string, maxLength: 200 }
+        description: |
+          The refund id, at most 200 characters, unique per organization (claimed
+          through its own stream). A provider prefix (`stripe:re_…`, anything not
+          `manual:`) makes it a provider's refund, which only a service may write.
     put:
       tags: [payments]
       summary: Record a refund made at the provider
@@ -258,15 +261,22 @@ paths:
         refund the provider already made, usually from the provider's connector
         (stripe-service, from `charge.refunded`) calling as a service.
 
-        An upsert keyed by `refund_id`. The same body again writes nothing; a
-        changed status, amount, date or reason updates the refund. A `pending`
-        that arrives after the refund settled (`succeeded`, `failed`,
-        `canceled`) changes nothing. The decision is made on the payment's own
-        stream at the version read, so concurrent refunds never both count.
+        **Who:** a provider's refund (an id not prefixed `manual:`) is created or
+        changed only by a service. A person, agent or key needs
+        `payment.refund_record` (admin), records only `manual:` refunds, and only
+        on a payment no provider collected.
 
-        Only `succeeded` refunds count towards `refunded_cents`; they may not
-        come to more than the payment. The payment's own `status` stays
-        `succeeded`.
+        **The upsert rule** (the same in invoice-service): the amount never
+        changes after the first write; `pending` never overwrites a final status
+        (`succeeded`, `failed`, `canceled`), and between final statuses the last
+        write wins; the same body again writes nothing (an absent date or reason
+        keeps the stored one). The decision is made on the payment's own stream at
+        the version read, and the refund id is claimed through its own stream, so
+        concurrent writes never both count and one id is never on two payments.
+
+        Pending and succeeded refunds together may not exceed the payment; only
+        `succeeded` ones count towards `refunded_cents`. The payment's own
+        `status` stays `succeeded`.
       requestBody:
         required: true
         content:
@@ -290,9 +300,9 @@ paths:
                 provider:
                   $ref: "#/components/schemas/Provider"
                   description: |
-                    Who made the refund. Absent: the payment's provider when a
-                    service records it, `manual` otherwise. Only a service may name
-                    a provider other than `manual`.
+                    Who made the refund. Absent: `manual` for a `manual:` refund,
+                    the payment's provider otherwise. Only a service may name a
+                    provider other than `manual`.
       responses:
         "200":
           description: The refund as recorded, and the payment with all its refunds (no `invoice`)
@@ -303,10 +313,10 @@ paths:
                 properties:
                   refund: { $ref: "#/components/schemas/Refund" }
                   payment: { $ref: "#/components/schemas/Payment" }
-        "400": { description: "Malformed body, a non-positive amount, currency_mismatch, date_before_payment, or a `document_date` that is not a day or is in the future" }
-        "403": { description: "No `payment.refund_record` (a read-only credential, a viewer), or a provider other than `manual` named by a caller that is not a service" }
+        "400": { description: "Malformed body, a non-positive amount, invalid_refund_id (over 200 characters), currency_mismatch, date_before_payment, or a `document_date` that is not a day or is in the future" }
+        "403": { description: "forbidden: no `payment.refund_record` (it needs admin; a read-only credential never has it); or provider_refund: a caller that is not a service writing a provider's refund (an id not prefixed `manual:`, or `provider` other than `manual`)" }
         "404": { description: No such charge in this org }
-        "409": { description: "not_refundable (the payment did not succeed), refund_exceeds_payment, refund_on_other_payment, or conflict (changed concurrently three times: retry)" }
+        "409": { description: "not_refundable (the payment did not succeed), provider_managed (a person, on a payment a provider collected), refund_mismatch (another amount for a known refund), refund_exceeds_payment (pending and succeeded over the payment), refund_on_other_payment, or conflict (changed concurrently: retry)" }
 
 components:
   securitySchemes:
@@ -368,7 +378,7 @@ components:
         refund_status: { $ref: "#/components/schemas/PaymentRefundStatus" }
         refunds:
           type: array
-          description: "1.3.0: only in `GET /payments/{ref}` and the refund answer; oldest `document_date` first."
+          description: "1.3.0: only in `GET /payments/{ref}` and the refund answer; ordered by (document_date, created_at, id)."
           items: { $ref: "#/components/schemas/Refund" }
         invoice:
           description: |

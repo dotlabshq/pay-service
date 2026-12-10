@@ -54,7 +54,7 @@ export function makeServiceToken(name = 'svc'): string {
 /** What a role is allowed by this service's manifest, the way org-service would answer. */
 const BY_ROLE: Record<string, string[]> = {
   viewer: ['payment.read'],
-  member: ['payment.read', 'payment.charge', 'payment.link_invoice', 'payment.refund_record'],
+  member: ['payment.read', 'payment.charge', 'payment.link_invoice'],
   admin: ['payment.read', 'payment.charge', 'payment.link_invoice', 'payment.refund_record'],
   owner: ['payment.read', 'payment.charge', 'payment.link_invoice', 'payment.refund_record'],
 }

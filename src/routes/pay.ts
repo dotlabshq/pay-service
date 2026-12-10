@@ -33,6 +33,9 @@ const Charge = z.object({
  */
 const LinkInvoice = z.object({ invoice_id: z.string().min(1) })
 
+/** The longest refund id: a provider's prefix and its own id, with room to spare. */
+const REFUND_ID_MAX = 200
+
 /** A refund made at the provider (1.3.0). snake_case only: no caller ever spoke camelCase to this route. */
 const Refund = z.object({
   amount_cents: z.number().int().positive(),
@@ -127,24 +130,32 @@ export function payRouter(store: Store, orgBaseUrl: string, customersBaseUrl: st
     return c.json({ payment: await withInvoice(c, payment) })
   })
   /**
-   * Record a refund made at the provider (1.3.0): an upsert keyed by the provider's refund id, idempotent. This service
-   * moves no money and calls no provider; it writes down what the provider says it did. In practice the provider's
-   * connector (stripe-service, from `charge.refunded`) calls it as a service. A person may record a refund made some
-   * other way (`manual`), but cannot say a provider made it: like a charge's outcome, that is a service's to assert.
+   * Record a refund made at the provider (1.3.0): an upsert keyed by the refund id, idempotent. This service moves no
+   * money and calls no provider; it writes down what the provider says it did. In practice the provider's connector
+   * (stripe-service, from `charge.refunded`) calls it as a service.
+   *
+   * A refund id with a provider prefix (`stripe:re_…`, anything that is not `manual:`) is a provider's refund: only a
+   * service may create or change it (403 `provider_refund`), as only a service may assert a charge's outcome. A person
+   * (an admin: `payment.refund_record`) records only `manual:` refunds, made some other way, and only on a payment no
+   * provider collected (409 `provider_managed`), so a manual refund never blocks or rewrites a provider's.
    */
   app.put('/payments/:ref/refunds/:refund_id', permit(org, 'payment.refund_record'), zValidator('json', Refund), async (c) => {
     const body = c.req.valid('json')
+    const refund_id = c.req.param('refund_id')
+    if (refund_id.length > REFUND_ID_MAX) return c.json({ error: 'invalid_refund_id', message: `refund_id is at most ${REFUND_ID_MAX} characters` }, 400)
+    const isManual = refund_id.startsWith('manual:')
     const isService = c.get('principal').kind === 'service'
-    if (!isService && body.provider !== undefined && body.provider !== 'manual') {
-      return c.json({ error: 'forbidden', message: 'Only a service may record a refund its provider made; record it as manual' }, 403)
+    if (!isService && (!isManual || (body.provider !== undefined && body.provider !== 'manual'))) {
+      return c.json({ error: 'provider_refund', message: 'Only a service may record a provider\'s refund; a person records `manual:` refunds' }, 403)
     }
-    const result = await store.recordRefund(orgOf(c), c.req.param('ref'), c.req.param('refund_id'), {
+    const result = await store.recordRefund(orgOf(c), c.req.param('ref'), refund_id, {
       amount_cents: body.amount_cents, currency: body.currency, status: body.status,
       ...(body.document_date !== undefined ? { document_date: body.document_date } : {}),
       ...(body.reason !== undefined ? { reason: body.reason } : {}),
       ...(body.provider !== undefined ? { provider: body.provider } : {}),
-      // a service records what its provider did: the payment's own, unless it says otherwise
-      default_provider: isService ? 'payment' : 'manual',
+      // a manual refund is `manual`; a provider's refund is the payment's provider's, unless the service says otherwise
+      default_provider: isManual ? 'manual' : 'payment',
+      caller: isService ? 'service' : 'person',
     }, auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json(result)
   })

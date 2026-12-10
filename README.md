@@ -80,7 +80,8 @@ proves who is calling and `requireOrg` (from `@baseworks/org`) resolves
   anything: closed, not open. If org-service cannot be asked the answer is
   `502 authz_unavailable`, never yes.
 - The manifest's actions: `payment.read` (min role `viewer`, access `read`),
-  `payment.charge`, `payment.link_invoice` and `payment.refund_record` (min role `member`, access `write`). A read-only credential
+  `payment.charge` and `payment.link_invoice` (min role `member`, access `write`), `payment.refund_record` (min role
+  `admin`, access `write`; a service records provider refunds without being asked). A read-only credential
   (a read API token, a read agent, a read organization key) can read and never
   charge; org-service answers for the credential, not only for the role.
 - A permission answer is remembered for `PAY_PERMISSION_CACHE_SECONDS` (15)
@@ -123,34 +124,56 @@ provider's connector records it as a service: stripe-service 1.6.0 calls this
 route from `charge.refunded`.
 
 `PUT /payments/:ref/refunds/:refund_id` with `{ amount_cents, currency, status:
-'succeeded' | 'pending' | 'failed' | 'canceled', document_date?, reason?, provider? }`:
+'succeeded' | 'pending' | 'failed' | 'canceled', document_date?, reason?, provider? }`.
 
-- an **upsert keyed by `refund_id`**, the provider's id (`stripe:re_…`), unique per
-  organization. The same body again writes nothing; a changed status, amount, date
-  or reason is a new `PaymentRefundRecorded` event on the same refund. A `pending`
-  arriving after the refund settled (`succeeded`, `failed`, `canceled`) is late news
-  and changes nothing, so webhooks out of order cannot undo a refund. A succeeded
-  refund that later fails at the provider stops counting.
-- decided on the **payment stream**: its refunds are folded from its own events and
-  the new one is appended at the version read, so two concurrent refunds can never
-  both count against the same amount (the loser reads again and decides again).
-- **refused**: `404 not_found`; `409 not_refundable` (only a `succeeded` payment);
-  `409 refund_exceeds_payment` (succeeded refunds would come to more than the
-  payment); `409 refund_on_other_payment` (that refund id is recorded on another
-  payment); `400 currency_mismatch`; `400 date_before_payment`; and core's date
-  refusals (a future day, not a day).
-- `document_date` (workspace ADR 0010): absent is today in UTC for a new refund
-  and the date it already has for a known one; never before the payment's.
-- `provider`: absent, a service's refund is its payment's provider's, a person's is
-  `manual`. A person may record a refund made some other way (a bank transfer back),
-  never say a provider made one: like a charge's outcome, that is a service's to assert
-  (403 `forbidden`).
+**Who may record what.**
+
+- A refund id with a provider prefix (`stripe:re_…`, anything that is not
+  `manual:`) is a **provider's refund**: only a `type: 'service'` caller may create or
+  change it. Anyone else gets `403 provider_refund`, also when `provider` is left out
+  on an update of an existing provider refund.
+- A person, agent or key records only **`manual:` refunds** (money given back some
+  other way), needs `payment.refund_record`, which is **admin**, and only on a payment
+  **no provider collected** (`409 provider_managed` on a provider's payment). So a
+  manual refund never blocks or rewrites a provider's refund.
+
+**Refund ids are unique per organization, serialized.** The id is claimed through
+its own stream (`sha256(refund:<refund_id>)`, event `RefundIdClaimed`, written at
+expected version 0, for good). Of two concurrent writes of one id on two payments,
+one wins and the other gets `409 refund_on_other_payment`. The id is at most 200
+characters (`400 invalid_refund_id`).
+
+**One upsert rule** (the same in invoice-service):
+
+- the amount never changes after the first write: another `amount_cents` is
+  `409 refund_mismatch`;
+- `pending` never overwrites a final status (`succeeded`, `failed`, `canceled`);
+  between final statuses the last write wins (a succeeded refund that later fails at
+  the provider stops counting);
+- the same body again writes nothing. An absent `document_date` or `reason` keeps
+  the stored one.
+
+**The cap.** `pending` and `succeeded` refunds together may not exceed the payment
+(`409 refund_exceeds_payment`), so an accepted pending refund can always become
+succeeded. Only `succeeded` ones count towards `refunded_cents`.
+
+Also refused: `404 not_found`, `409 not_refundable` (only a `succeeded` payment),
+`400 currency_mismatch`, `400 date_before_payment`, and core's date refusals (a
+future day, not a day). `document_date` (workspace ADR 0010): absent is today in UTC
+for a new refund and the date it already has for a known one, never before the
+payment's.
+
+Each decision is made on the **payment stream**: its refunds are folded from its own
+events and the change is appended at the version read, so two concurrent refunds
+can never both count against the same amount (the loser reads again and decides
+again). `provider`: absent, a `manual:` refund is `manual` and a provider's refund
+is its payment's provider's.
 
 Every payment answers `refunded_cents` (the sum of its `succeeded` refunds) and
 `refund_status` (`none`, `partially_refunded`, `refunded`). **Its own `status` stays
 `succeeded`**: the money was collected, and some or all of it was given back
 afterwards. `GET /payments/:ref` adds `refunds: [{ id, amount_cents, status,
-document_date, reason, created_at }]`, oldest date first; lists carry the two totals
+document_date, reason, created_at }]`, ordered by `(document_date, created_at, id)`; lists carry the two totals
 only and filter with `?refund_status=` (`none` includes every payment recorded
 before 1.3.0). The read model gains `refunded_cents` and `refund_status` on
 `read_payments` and the table `read_payment_refunds` at boot; no rebuild.
@@ -159,6 +182,7 @@ Billing does nothing automatically with a refund, and there is no credit note ye
 
 > **No rollback below 1.3.0 once a `PaymentRefundRecorded` event is written.** An
 > older service does not fold it: the payment would read as never refunded.
+> **Deploy every instance of 1.3.0 together; an older instance does not fold refund events.**
 
 ## An outcome is asserted by whoever collected it
 

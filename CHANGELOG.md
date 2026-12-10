@@ -9,24 +9,36 @@ provider did. Billing does nothing automatically with a refund, and there is no 
 > **No rollback below 1.3.0 once a `PaymentRefundRecorded` event is written.** An older service does not fold it: the
 > payment would read as never refunded, and its invoice as paid.
 
-**Deploy the service before stripe-service 1.6.0 or a caller of `recordRefund()`:** an older service answers the route
+**Deploy every instance of 1.3.0 together; an older instance does not fold refund events.** Deploy the service before
+stripe-service 1.6.0 or a caller of `recordRefund()`:** an older service answers the route
 with 404 and ignores `refund_status` (the whole list is answered).
 
 - `PUT /payments/:ref/refunds/:refund_id` `{ amount_cents, currency, status: succeeded | pending | failed | canceled,
-  document_date?, reason?, provider? }`, permission **`payment.refund_record`** (min role `member`, access `write`;
-  registered with org-service at boot; a service is not asked, as for every route). An upsert keyed by the provider's
-  refund id (`stripe:re_…`, unique per org): the same body writes nothing, a changed status, amount, date or reason
-  updates it, and a `pending` after the refund settled changes nothing. Decided on the payment's stream at the version
-  read, so concurrent refunds never both count. Refused: `409 not_refundable` (only a succeeded payment),
-  `409 refund_exceeds_payment` (succeeded refunds over the amount), `409 refund_on_other_payment`,
-  `400 currency_mismatch`, `400 date_before_payment`, and a future or impossible `document_date`. Absent, the date is
-  today in UTC for a new refund and the one it has for a known one. A person may only record a `manual` refund; naming
-  another provider is a service's (403).
+  document_date?, reason?, provider? }`. pay moves no money: it records what the provider did.
+  - **Who:** a refund id with a provider prefix (`stripe:re_…`, anything not `manual:`) is created or changed only by a
+    `type: 'service'` caller; anyone else gets `403 provider_refund`, also when `provider` is omitted on an update of a
+    provider refund. A person records only `manual:` refunds, needs **`payment.refund_record` (min role `admin`, access
+    `write`)**, and only on a payment no provider collected (`409 provider_managed`), so a manual refund never blocks or
+    rewrites a provider's. A service is not asked about the permission, as on every route.
+  - **Unique ids, serialized:** a refund id is claimed through its own stream (`RefundIdClaimed` at expected version 0,
+    for good); of two concurrent writes of one id on two payments one wins, the other gets `409 refund_on_other_payment`.
+    At most 200 characters (`400 invalid_refund_id`).
+  - **One upsert rule (the same in invoice-service):** the amount never changes after the first write (`409
+    refund_mismatch`); `pending` never overwrites a final status (`succeeded`, `failed`, `canceled`), and between final
+    statuses the last write wins; the same body again writes nothing (an absent `document_date` or `reason` keeps the
+    stored one).
+  - **Cap:** pending and succeeded refunds together may not exceed the payment (`409 refund_exceeds_payment`), so an
+    accepted pending refund can always succeed. Only succeeded refunds count towards `refunded_cents`.
+  - Also refused: `409 not_refundable` (only a succeeded payment), `400 currency_mismatch`, `400 date_before_payment`,
+    and a future or impossible `document_date`. Absent, the date is today in UTC for a new refund and the stored one for
+    a known one. Each decision is made on the payment's stream at the version read.
 - Every payment answers `refunded_cents` (sum of succeeded refunds) and `refund_status` (`none`, `partially_refunded`,
   `refunded`). **Its own `status` stays `succeeded`.** `GET /payments/:ref` adds `refunds: [{ id, amount_cents, status,
-  document_date, reason, created_at }]`; list rows carry the two totals only. Payments from before read `0` / `none`.
+  document_date, reason, created_at }]`, ordered by `(document_date, created_at, id)`; list rows carry the two totals
+  only. Payments from before read `0` / `none`.
 - `GET /payments?refund_status=` (`none` includes every older payment; `400 invalid_refund_status`). Paging unchanged.
-- Event `PaymentRefundRecorded` (snake_case, audit envelope; it carries the payment's totals after it). The read model
+- Events `PaymentRefundRecorded` (snake_case, audit envelope; it carries the payment's totals after it) and
+  `RefundIdClaimed` (the claim stream, not folded). The read model
   gains `refunded_cents` and `refund_status` on `read_payments` and the table `read_payment_refunds` at boot; no rebuild.
 - Client: `recordRefund(ref, refund_id, input)`; `list({ refund_status })`; types `RefundStatus`, `PaymentRefundStatus`,
   `PaymentRefund`, `PaymentRefundRow`, `RecordRefundInput`, `RecordRefundResult`, `PaymentWithRefunds`;

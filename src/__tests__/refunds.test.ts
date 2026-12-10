@@ -4,10 +4,12 @@
  * `pending` after the refund settled changes nothing. The payment answers `refunded_cents` (succeeded refunds only) and
  * `refund_status`; its own `status` stays `succeeded`. pay moves no money: it writes down what the provider did.
  */
+import { createHash } from 'node:crypto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { FoldBase } from '@baseworks/foldbase'
 import { signHs256Jwt } from '@baseworks/auth/jwt'
 import { addDays, todayUtc } from '@baseworks/core/document-date'
+import { PAY_ACTIONS } from '../lib/org.js'
 import { JWT_SECRET, bootTestFoldBase, fakeOrgService, makeServiceToken, makeTestApp, makeToken, newOrgId, type TestFoldBase } from './setup.js'
 
 type App = Awaited<ReturnType<typeof makeTestApp>>
@@ -79,18 +81,29 @@ describe('PUT /payments/:ref/refunds/:refund_id', () => {
     expect(row).not.toHaveProperty('refunds')
   })
 
-  it('refuses succeeded refunds that would come to more than the payment, and writes nothing', async () => {
+  it('refuses refunds that would come to more than the payment, and writes nothing', async () => {
     const p = await charge()
     await refund(p['id'], 'stripe:re_1', { amount_cents: 4000 })
     const over = await refund(p['id'], 'stripe:re_2', { amount_cents: 1001 })
     expect(over.status).toBe(409)
     expect((await json(over))['error']).toBe('refund_exceeds_payment')
-    // raising a known refund past the payment is the same refusal
-    expect((await json(await refund(p['id'], 'stripe:re_1', { amount_cents: 5001 })))['error']).toBe('refund_exceeds_payment')
     expect(await refundEvents()).toHaveLength(1)
-    // a pending one over the remainder is recorded: only succeeded ones count
-    expect((await refund(p['id'], 'stripe:re_3', { amount_cents: 2000, status: 'pending' })).status).toBe(200)
-    expect(await get(p['id'])).toMatchObject({ refunded_cents: 4000, refund_status: 'partially_refunded' })
+  })
+
+  it('pending refunds count toward the cap, so an accepted pending refund can always succeed', async () => {
+    const p = await charge()
+    await refund(p['id'], 'stripe:re_1', { amount_cents: 3000, status: 'pending' })
+    const over = await refund(p['id'], 'stripe:re_2', { amount_cents: 2001, status: 'succeeded' })
+    expect(over.status).toBe(409)
+    expect((await json(over))['error']).toBe('refund_exceeds_payment')
+    expect((await json(await refund(p['id'], 'stripe:re_3', { amount_cents: 2001, status: 'pending' })))['error']).toBe('refund_exceeds_payment')
+    // up to the remainder is fine, and then the pending one succeeds
+    expect((await refund(p['id'], 'stripe:re_2', { amount_cents: 2000 })).status).toBe(200)
+    expect((await json(await refund(p['id'], 'stripe:re_1', { amount_cents: 3000 })))['payment']).toMatchObject({ refunded_cents: 5000, refund_status: 'refunded' })
+    // failed and canceled ones hold nothing
+    const q = await charge()
+    await refund(q['id'], 'stripe:re_f', { amount_cents: 5000, status: 'failed' })
+    expect((await refund(q['id'], 'stripe:re_g', { amount_cents: 5000, status: 'pending' })).status).toBe(200)
   })
 
   it('a failed or canceled refund is listed and not counted', async () => {
@@ -118,10 +131,35 @@ describe('PUT /payments/:ref/refunds/:refund_id', () => {
     expect((await get(p['id']))['refunds']).toHaveLength(1)
   })
 
-  it('a changed amount updates the refund and the total', async () => {
+  it('the amount never changes after the first write: refund_mismatch, whatever the status says', async () => {
     const p = await charge()
-    await refund(p['id'], 'stripe:re_1', { amount_cents: 1000 })
-    expect((await json(await refund(p['id'], 'stripe:re_1', { amount_cents: 5000 })))['payment']).toMatchObject({ refunded_cents: 5000, refund_status: 'refunded' })
+    await refund(p['id'], 'stripe:re_1', { amount_cents: 1000, status: 'pending' })
+    for (const status of ['pending', 'succeeded', 'failed']) {
+      const res = await refund(p['id'], 'stripe:re_1', { amount_cents: 900, status })
+      expect(res.status, status).toBe(409)
+      expect((await json(res))['error']).toBe('refund_mismatch')
+    }
+    expect(await refundEvents()).toHaveLength(1)
+    expect((await get(p['id']))['refunds'][0]).toMatchObject({ amount_cents: 1000, status: 'pending' })
+  })
+
+  it('between final statuses the last write wins; pending never overwrites one', async () => {
+    const p = await charge()
+    const states: string[] = []
+    for (const status of ['failed', 'pending', 'succeeded', 'pending', 'canceled', 'succeeded']) {
+      states.push((await json(await refund(p['id'], 'stripe:re_1', { amount_cents: 1000, status })))['refund']['status'])
+    }
+    expect(states).toEqual(['failed', 'failed', 'succeeded', 'succeeded', 'canceled', 'succeeded'])
+    expect((await refundEvents()).map((e) => e.payload['status'])).toEqual(['failed', 'succeeded', 'canceled', 'succeeded'])
+    expect(await get(p['id'])).toMatchObject({ refunded_cents: 1000 })
+  })
+
+  it('a refund id is at most 200 characters', async () => {
+    const p = await charge()
+    const long = await refund(p['id'], `stripe:${'x'.repeat(194)}`, { amount_cents: 100 })
+    expect(long.status).toBe(400)
+    expect((await json(long))['error']).toBe('invalid_refund_id')
+    expect((await refund(p['id'], `stripe:${'x'.repeat(193)}`, { amount_cents: 100 })).status).toBe(200)
   })
 
   it('only a succeeded payment can be refunded', async () => {
@@ -205,15 +243,43 @@ describe('who may record a refund', () => {
     expect(await refundEvents()).toEqual([])
   })
 
-  it('a member records a manual refund; saying a provider made it is a service\'s to say', async () => {
+  it('payment.refund_record needs an admin: a member is refused', async () => {
+    expect(PAY_ACTIONS['payment.refund_record']).toEqual({ min_role: 'admin', access: 'write' })
     const p = await charge()
     as('member')
-    const person = makeToken('u-member')
-    expect((await refund(p['id'], 'manual-1', { amount_cents: 100 }, person)).status).toBe(200)
-    expect((await refund(p['id'], 'manual-2', { amount_cents: 100, provider: 'manual' }, person)).status).toBe(200)
-    const forged = await refund(p['id'], 'stripe:re_x', { amount_cents: 100, provider: 'stripe' }, person)
-    expect(forged.status).toBe(403)
-    expect((await refundEvents()).map((e) => e.payload['provider'])).toEqual(['manual', 'manual'])
+    expect(await json(await refund(p['id'], 'manual:1', { amount_cents: 100 }, makeToken('u-member')))).toMatchObject({ error: 'forbidden', permission: 'payment.refund_record' })
+    expect(await refundEvents()).toEqual([])
+  })
+
+  it('a person records only manual: refunds; a provider\'s refund is a service\'s to create or change (403 provider_refund)', async () => {
+    const p = await charge()
+    as('admin')
+    const person = makeToken('u-admin')
+    expect((await refund(p['id'], 'manual:1', { amount_cents: 100 }, person)).status).toBe(200)
+    expect((await refund(p['id'], 'manual:2', { amount_cents: 100, provider: 'manual' }, person)).status).toBe(200)
+    for (const [id, extra] of [['stripe:re_x', {}], ['stripe:re_x', { provider: 'manual' }], ['re_x', {}], ['manual:3', { provider: 'stripe' }]] as const) {
+      const res = await refund(p['id'], id, { amount_cents: 100, ...extra }, person)
+      expect(res.status, id).toBe(403)
+      expect((await json(res))['error']).toBe('provider_refund')
+    }
+    // a provider's refund the service recorded: a person cannot change it, provider omitted or not
+    await refund(p['id'], 'stripe:re_s', { amount_cents: 100, status: 'pending' })
+    const change = await refund(p['id'], 'stripe:re_s', { amount_cents: 100, status: 'canceled' }, person)
+    expect(change.status).toBe(403)
+    expect((await json(change))['error']).toBe('provider_refund')
+    expect((await refundEvents()).map((e) => [e.payload['refund_id'], e.payload['provider'], e.payload['status']])).toEqual([
+      ['manual:1', 'manual', 'succeeded'], ['manual:2', 'manual', 'succeeded'], ['stripe:re_s', 'manual', 'pending'],
+    ])
+  })
+
+  it('a person records nothing on a payment a provider collected (409 provider_managed); a service still can', async () => {
+    const p = await charge({ provider: 'stripe', status: 'succeeded', provider_ref: 'pi_1' }, stripe)
+    as('admin')
+    const res = await refund(p['id'], 'manual:1', { amount_cents: 100 }, makeToken('u-admin'))
+    expect(res.status).toBe(409)
+    expect((await json(res))['error']).toBe('provider_managed')
+    expect((await refund(p['id'], 'stripe:re_1', { amount_cents: 5000 })).status).toBe(200)
+    expect(await get(p['id'])).toMatchObject({ refunded_cents: 5000, refund_status: 'refunded' })
   })
 
   it('a service is not asked about; its refund is its payment\'s provider\'s, and the event is snake_case with the audit envelope', async () => {
@@ -239,6 +305,40 @@ describe('order and concurrency', () => {
     const [a, b] = await Promise.all([refund(p['id'], 'stripe:re_a', { amount_cents: 3000 }), refund(p['id'], 'stripe:re_b', { amount_cents: 3000 })])
     expect([a.status, b.status].sort()).toEqual([200, 409])
     expect(await get(p['id'])).toMatchObject({ refunded_cents: 3000, refund_status: 'partially_refunded' })
+  })
+
+  it('a refund id is claimed through its own stream: two payments racing for one id, one wins, the other is refused', async () => {
+    for (let i = 0; i < 8; i++) {
+      const [a, b] = [await charge(), await charge()]
+      const id = `stripe:re_race_${i}`
+      const res = await Promise.all([refund(a['id'], id, { amount_cents: 5000 }), refund(b['id'], id, { amount_cents: 5000 })])
+      expect(res.map((r) => r.status).sort()).toEqual([200, 409])
+      const lost = res.find((r) => r.status === 409)!
+      expect((await json(lost))['error']).toBe('refund_on_other_payment')
+      // no payment reads refunded without the refund that makes it so
+      for (const p of [await get(a['id']), await get(b['id'])]) expect(p['refunds'].length > 0).toBe(p['refund_status'] !== 'none')
+      const claim = (await raw().readStream(createHash('sha256').update(`refund:${id}`).digest('hex'))) as unknown as Ev[]
+      expect(claim.map((e) => e.type)).toEqual(['RefundIdClaimed'])
+      expect([a['id'], b['id']]).toContain(claim[0]!.payload['payment_id'])
+    }
+  })
+
+  it('refunds are ordered by (document_date, created_at, id)', async () => {
+    const p = await charge()
+    // two refunds on one day recorded in the same instant: the id decides (the row key, a hash, would not)
+    const ids = ['stripe:re_m', 'stripe:re_n']
+    const hash = (id: string) => createHash('sha256').update(`refund:${id}`).digest('hex')
+    expect(hash(ids[0]!) > hash(ids[1]!)).toBe(true) // so sorting by the row key would put re_n first
+    let version = 1
+    for (const id of [...ids].reverse()) {
+      await raw().append(p['id'], version++, [{ type: 'PaymentRefundRecorded', streamId: p['id'], actor: 'test', payload: {
+        payment_id: p['id'], refund_id: id, refund_key: hash(id), amount_cents: 100, currency: 'EUR', status: 'succeeded', document_date: '2026-03-05',
+        reason: '', provider: 'stripe', created_at: 1_000, refunded_cents: 100 * version, refund_status: 'partially_refunded', at: 1_000,
+      } }], { streamType: 'payment' })
+    }
+    await refund(p['id'], 'stripe:re_a', { amount_cents: 100, document_date: '2026-03-06' })
+    await refund(p['id'], 'stripe:re_z', { amount_cents: 100, document_date: '2026-03-04' })
+    expect((await get(p['id']))['refunds'].map((r: { id: string }) => r.id)).toEqual(['stripe:re_z', 'stripe:re_m', 'stripe:re_n', 'stripe:re_a'])
   })
 
   it('every event lands at the next version of the payment stream', async () => {

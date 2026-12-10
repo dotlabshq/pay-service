@@ -44,8 +44,9 @@ await pay.list({ invoice_id: 'inv_123' })
 // payment recorded before its invoice was known: say which one, once (permission payment.link_invoice)
 await pay.linkInvoice(payment.id, 'inv_123')   // same invoice again: no-op; another: PayError 409 already_linked
 
-// a refund the provider made, recorded on its payment (1.3.0; permission payment.refund_record) — the provider's
-// connector does this as a service. Idempotent by refund id; a changed status or amount updates it.
+// a refund the provider made, recorded on its payment (1.3.0) — the provider's connector does this as a service.
+// Idempotent by refund id; the amount never changes; pending never overwrites a final status, the last final one wins.
+// A person (admin, payment.refund_record) records only `manual:` refunds, on a payment no provider collected.
 const { refund, payment: p } = await pay.recordRefund(payment.id, 'stripe:re_123', { amount_cents: 2000, currency: 'EUR', status: 'succeeded' })
 p.refunded_cents; p.refund_status   // 2000, 'partially_refunded'; p.status stays 'succeeded'
 await pay.list({ refund_status: 'refunded' })   // 'none' includes every payment from before 1.3.0
@@ -55,9 +56,11 @@ await pay.list({ refund_status: 'refunded' })   // 'none' includes every payment
 made at the provider and only recorded here. A payment answers `refunded_cents` (the
 sum of its `succeeded` refunds) and `refund_status` (`none`, `partially_refunded`,
 `refunded`); `get()` adds `refunds`. Its own `status` stays `succeeded`. Refused:
-`409 not_refundable` (the payment did not succeed), `409 refund_exceeds_payment`,
-`409 refund_on_other_payment`, `400 currency_mismatch`, `400 date_before_payment`.
-A person may record only a `manual` refund. A service older than 1.3.0 answers
+`403 provider_refund` (a provider's refund from a non-service), `409 provider_managed`,
+`409 not_refundable`, `409 refund_mismatch`, `409 refund_exceeds_payment` (pending and
+succeeded over the payment), `409 refund_on_other_payment`, `400 currency_mismatch`,
+`400 date_before_payment`, `400 invalid_refund_id`. Deploy every instance of the
+service together: an older one does not fold refund events. A service older than 1.3.0 answers
 `recordRefund()` with 404 and ignores `refund_status`: deploy it first.
 
 Every payment has a `document_date` (`YYYY-MM-DD`, 1.2.0). Absent on a charge it
@@ -68,7 +71,7 @@ day of `created_at`. A service older than 1.2.0 ignores `document_date`, `from`
 and `to`: deploy it first.
 
 What a caller may do is decided by org-service: `payment.read` to list and get,
-`payment.charge` to charge, `payment.link_invoice` to link, `payment.refund_record` to record a refund. Errors throw `PayError` (`.status`, `.code`):
+`payment.charge` to charge, `payment.link_invoice` to link, `payment.refund_record` (admin) to record a manual refund. Errors throw `PayError` (`.status`, `.code`):
 `400 bad_amount`, `403 forbidden` (no permission; a read-only credential cannot
 charge; `status`, `provider_ref` and `failure_reason` are a service's alone),
 `404 customer_not_found`, `409 already_linked`, `502 authz_unavailable`. A declined charge is **not**

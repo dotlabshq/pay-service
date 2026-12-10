@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { type FoldBase, FoldBaseError } from '@baseworks/foldbase'
-import { PaymentEvents } from '@baseworks/pay/events'
+import { PaymentEvents, RefundIdEvents } from '@baseworks/pay/events'
 import type {
   PaymentFields, PaymentRefund, PaymentRefundRow, PaymentRefundStatus, PaymentRow, Provider, PaymentStatus, RefundStatus,
 } from '@baseworks/pay'
@@ -87,8 +87,8 @@ function refundTotals(amount_cents: number, refunds: Iterable<{ amount_cents: nu
 
 const PAYMENT_REFUND_STATUSES = ['none', 'partially_refunded', 'refunded'] as const
 
-/** A refund the provider has settled one way or the other. A `pending` arriving after it is late news and changes nothing. */
-const SETTLED: ReadonlySet<RefundStatus> = new Set(['succeeded', 'failed', 'canceled'])
+/** A refund's final statuses. `pending` never overwrites one; between them the last write wins. */
+const FINAL: ReadonlySet<RefundStatus> = new Set(['succeeded', 'failed', 'canceled'])
 
 /** Run a charge through a provider. Synchronous for the built-in providers:
  *  `manual` records money collected out-of-band; `mock` simulates a gateway.
@@ -126,6 +126,8 @@ export interface RefundArgs {
   provider?: Provider
   /** What a new refund is recorded as made by when `provider` is absent: the route's choice; `payment` is the payment's own provider. */
   default_provider: Provider | 'payment'
+  /** A service (the provider's connector) or a person: a person records only on a payment no provider collected. */
+  caller: 'service' | 'person'
 }
 
 /** A refund as the payment stream holds it: the last `PaymentRefundRecorded` for its id. */
@@ -141,6 +143,7 @@ export function createStore(fb: FoldBase) {
     return {
       q: t.withAuth({ uid: 'pay-service', role: 'admin' }),
       payments: t.catalog(PaymentEvents),
+      refundIds: t.catalog(RefundIdEvents),
     }
   }
 
@@ -261,7 +264,7 @@ export function createStore(fb: FoldBase) {
   /** The payment's refunds, oldest `document_date` first. */
   async function refundsOf(orgId: string, paymentId: string): Promise<PaymentRefund[]> {
     const { q } = scoped(orgId)
-    const res = await q.query<PaymentRefundRow>('payment_refunds', { where: { payment_id: { eq: paymentId } }, sort: ['document_date', 'created_at', 'id'], limit: 10_000 })
+    const res = await q.query<PaymentRefundRow>('payment_refunds', { where: { payment_id: { eq: paymentId } }, sort: ['document_date', 'created_at', 'refund_id'], limit: 10_000 })
     return res.rows.map(toRefund)
   }
 
@@ -272,30 +275,60 @@ export function createStore(fb: FoldBase) {
   }
 
   /**
-   * Record a refund the provider made (1.3.0). An upsert keyed by the provider's `refund_id`, decided on the payment
-   * stream itself: its refunds are folded from the stream's own events and the new one is appended at the version that
-   * was read, so two writers never both count against the same total (the loser reads again and decides again).
+   * Who holds a refund id: the payment named by the first event of its claim stream, or null while nobody does. A refund
+   * id is claimed once, for good: the provider's refund belongs to one charge.
+   */
+  async function refundIdHolder(orgId: string, key: string): Promise<string | null> {
+    const events = await scoped(orgId).q.readStream(key, { limit: 1 })
+    const first = events[0]
+    return first ? String((first.payload as { payment_id?: unknown }).payment_id ?? '') : null
+  }
+  /**
+   * Claim a refund id for a payment: append to the id's own stream at expected version 0, which only one writer ever
+   * wins. A loser that finds the id held by this payment carries on; held by another, it is refused.
+   */
+  async function claimRefundId(orgId: string, key: string, refund_id: string, payment_id: string, audit: Audit): Promise<void> {
+    try {
+      await scoped(orgId).refundIds.emit(key, 0, 'RefundIdClaimed', { refund_id, payment_id, at: Date.now() }, audit)
+    } catch (e) {
+      if (!(e instanceof FoldBaseError && e.status === 409)) throw e
+      if ((await refundIdHolder(orgId, key)) !== payment_id) throw refundOnOtherPayment(refund_id)
+    }
+  }
+  const refundOnOtherPayment = (refund_id: string) => new StoreError(409, 'refund_on_other_payment', `Refund ${refund_id} is recorded on another payment`)
+
+  /**
+   * Record a refund made at the provider (1.3.0). An upsert keyed by `refund_id`, decided on the payment stream itself:
+   * its refunds are folded from the stream's own events and the change is appended at the version that was read, so two
+   * writers never both count against the same total (the loser reads again and decides again). The refund id is claimed
+   * through its own stream first, so one id is never on two payments.
    *
-   * - the same refund again (nothing that would change) writes nothing;
-   * - a `pending` arriving after the refund settled (`succeeded`, `failed`, `canceled`) is late news: nothing written;
-   * - a changed status, amount, date, reason or provider is a new event on the same refund.
+   * The upsert rule (the same in invoice-service):
+   * - the amount never changes after the first write: another `amount_cents` is 409 `refund_mismatch`;
+   * - `pending` never overwrites a final status (`succeeded`, `failed`, `canceled`); between final statuses the last
+   *   write wins;
+   * - the same body again writes nothing (an absent `document_date` or `reason` keeps the stored one).
+   * - `pending` and `succeeded` refunds together may not exceed the payment (409 `refund_exceeds_payment`), so an accepted
+   *   pending refund can always succeed. Only `succeeded` ones count towards `refunded_cents`.
    *
-   * Refused: 404 `not_found`; 409 `not_refundable` (the payment did not succeed); 409 `refund_on_other_payment` (that
-   * refund id is recorded on another payment); 400 `bad_amount`, `currency_mismatch`, `date_before_payment` (and core's
-   * date refusals); 409 `refund_exceeds_payment` (succeeded refunds would come to more than the payment).
+   * A person (`caller: 'person'`) records only on a payment no provider collected (409 `provider_managed`); which ids
+   * they may use is the route's to check. Refused too: 404 `not_found`; 409 `not_refundable` (the payment did not
+   * succeed); 409 `refund_on_other_payment`; 400 `bad_amount`, `currency_mismatch`, `date_before_payment` (and core's
+   * date refusals).
    */
   async function recordRefund(orgId: string, ref: string, refund_id: string, input: RefundArgs, audit: Audit): Promise<{ refund: PaymentRefund; payment: PaymentFields & { refunds: PaymentRefund[] } }> {
     if (!Number.isInteger(input.amount_cents) || input.amount_cents <= 0) throw new StoreError(400, 'bad_amount', 'amount_cents must be a positive integer')
     const { q, payments } = scoped(orgId)
     const key = refundKey(refund_id)
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 5; attempt++) {
       const row = await paymentRowByRef(orgId, ref)
       if (!row) throw new StoreError(404, 'not_found', 'Payment not found')
       const payment = toPayment(row)
+      if (input.caller === 'person' && payment.provider !== 'manual') throw new StoreError(409, 'provider_managed', `This payment was collected by ${payment.provider}: its refunds are recorded by the provider's connector`)
       if (payment.status !== 'succeeded') throw new StoreError(409, 'not_refundable', `Only a succeeded payment can be refunded; this one is ${payment.status}`)
       if (input.currency.toUpperCase() !== payment.currency.toUpperCase()) throw new StoreError(400, 'currency_mismatch', `The payment is in ${payment.currency}, the refund in ${input.currency}`)
-      const elsewhere = await q.query<PaymentRefundRow>('payment_refunds', { where: { id: { eq: key } }, limit: 1 })
-      if (elsewhere.rows[0] && elsewhere.rows[0].payment_id !== row.id) throw new StoreError(409, 'refund_on_other_payment', `Refund ${refund_id} is recorded on another payment`)
+      const holder = await refundIdHolder(orgId, key)
+      if (holder !== null && holder !== row.id) throw refundOnOtherPayment(refund_id)
 
       // The refunds as the stream says, and the version they were read at.
       const events = await q.readStream(row.id, { limit: 10_000 })
@@ -311,8 +344,11 @@ export function createStore(fb: FoldBase) {
         const full = (await getPaymentWithRefunds(orgId, row.id))!
         return { refund: full.refunds.find((r) => r.id === refund_id)!, payment: full }
       }
-      // Late news: the refund is settled and this says it is still pending.
-      if (before && SETTLED.has(before.status) && input.status === 'pending') return answer()
+      if (before && before.amount_cents !== input.amount_cents) {
+        throw new StoreError(409, 'refund_mismatch', `Refund ${refund_id} was recorded for ${before.amount_cents}; its amount does not change`)
+      }
+      // pending never overwrites a final status: late news, nothing written
+      if (before && FINAL.has(before.status) && input.status === 'pending') return answer()
 
       const document_date = input.document_date !== undefined || !before ? resolveDocumentDate(input.document_date) : before.document_date
       if (compareDocumentDate(parseDocumentDate(document_date), parseDocumentDate(payment.document_date)) < 0) {
@@ -322,18 +358,20 @@ export function createStore(fb: FoldBase) {
         amount_cents: input.amount_cents, currency: payment.currency, status: input.status, document_date,
         reason: input.reason ?? before?.reason ?? '', provider: input.provider ?? before?.provider ?? (input.default_provider === 'payment' ? payment.provider : input.default_provider),
       }
-      if (before && before.amount_cents === next.amount_cents && before.status === next.status && before.document_date === next.document_date &&
+      if (before && before.status === next.status && before.document_date === next.document_date &&
         before.reason === next.reason && before.provider === next.provider) return answer()
 
-      const totals = refundTotals(payment.amount_cents, [...[...recorded.entries()].filter(([id]) => id !== refund_id).map(([, r]) => r), next])
-      if (totals.refunded_cents > payment.amount_cents) {
-        throw new StoreError(409, 'refund_exceeds_payment', `Succeeded refunds would come to ${totals.refunded_cents} of a payment of ${payment.amount_cents}`)
+      const all = [...[...recorded.entries()].filter(([id]) => id !== refund_id).map(([, r]) => r), next]
+      const held = all.reduce((n, r) => n + (r.status === 'succeeded' || r.status === 'pending' ? r.amount_cents : 0), 0)
+      if (held > payment.amount_cents) {
+        throw new StoreError(409, 'refund_exceeds_payment', `Pending and succeeded refunds would come to ${held} of a payment of ${payment.amount_cents}`)
       }
-      const at = Date.now()
+      if (holder === null) await claimRefundId(orgId, key, refund_id, row.id, audit)
+      const recordedAt = Date.now() // audit only: the event's `at`, and a new refund's `created_at`
       try {
         await payments.emit(row.id, version, 'PaymentRefundRecorded', {
           payment_id: row.id, refund_id, refund_key: key, ...next,
-          created_at: before?.created_at ?? at, ...totals, at,
+          created_at: before?.created_at ?? recordedAt, ...refundTotals(payment.amount_cents, all), at: recordedAt,
         }, audit)
       } catch (e) {
         if (e instanceof FoldBaseError && e.status === 409) continue // the payment changed meanwhile: read it again and decide

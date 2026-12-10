@@ -77,9 +77,9 @@ export interface PaymentFields {
   created_at: number
 }
 
-/** A refund of a payment, as `GET /payments/:ref` answers it in `refunds` (1.3.0), oldest `document_date` first. */
+/** A refund of a payment, as `GET /payments/:ref` answers it in `refunds` (1.3.0), ordered by `(document_date, created_at, id)`. */
 export interface PaymentRefund {
-  /** The provider's refund id, e.g. `stripe:re_…`: the key it is recorded under. */
+  /** The refund id it is recorded under: the provider's (`stripe:re_…`) or `manual:…`. */
   id: string
   amount_cents: number
   status: RefundStatus
@@ -90,12 +90,17 @@ export interface PaymentRefund {
   created_at: number
 }
 
-/** What `PUT /payments/:ref/refunds/:refund_id` takes (1.3.0; permission `payment.refund_record`). */
+/**
+ * What `PUT /payments/:ref/refunds/:refund_id` takes (1.3.0). A provider's refund (an id not prefixed `manual:`) is a
+ * service's alone; a person needs `payment.refund_record` (admin), records `manual:` refunds only, on a payment no
+ * provider collected.
+ */
 export interface RecordRefundInput {
-  /** Integer cents, greater than zero. */
+  /** Integer cents, greater than zero. Fixed by the first write: another amount later is `409 refund_mismatch`. */
   amount_cents: number
   /** The payment's currency; another is refused (`400 currency_mismatch`). */
   currency: string
+  /** `pending` never overwrites a final status; between final statuses the last write wins. */
   status: RefundStatus
   /**
    * The day of the refund, `YYYY-MM-DD`. Absent: today in UTC for a new refund, the date it already has for a known
@@ -103,7 +108,7 @@ export interface RecordRefundInput {
    */
   document_date?: DocumentDate | string
   reason?: string
-  /** Who made the refund. Absent: the payment's provider when a service records it, `manual` otherwise. */
+  /** Who made the refund. Absent: `manual` for a `manual:` refund, the payment's provider otherwise. Only a service names another than `manual`. */
   provider?: Provider
 }
 

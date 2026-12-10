@@ -73,3 +73,16 @@ export const PaymentEvents = defineAggregate('payment', {
     at: z.number().int(),
   }),
 })
+
+/**
+ * The claim on a refund id (1.3.0): a stream of its own per refund id (`sha256(refund:<refund_id>)`), whose first event,
+ * written at expected version 0, says which payment the refund belongs to. Only one writer wins it, so one refund id is
+ * never recorded on two payments. Not folded into any read model.
+ */
+export const RefundIdEvents = defineAggregate('payment_refund_id', {
+  RefundIdClaimed: z.object({
+    refund_id: z.string().min(1),
+    payment_id: z.string().min(1),
+    at: z.number().int(),
+  }),
+})

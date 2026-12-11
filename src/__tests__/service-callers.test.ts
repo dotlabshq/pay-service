@@ -40,9 +40,9 @@ afterEach(() => {
 })
 
 describe('the manifest names who may call each action as themselves', () => {
-  it('stripe everything it does from its webhook; driptab reads (its billing page)', () => {
+  it('stripe everything it does from its webhook; `product` (the realm\'s product backend, never a product\'s name) reads', () => {
     expect(Object.fromEntries(Object.entries(PAY_ACTIONS).map(([a, s]) => [a, s.services]))).toEqual({
-      'payment.read': ['stripe', 'driptab'],
+      'payment.read': ['stripe', 'product'],
       'payment.charge': ['stripe'],
       'payment.link_invoice': ['stripe'],
       'payment.refund_record': ['stripe'],
@@ -52,6 +52,7 @@ describe('the manifest names who may call each action as themselves', () => {
 
 describe('stage 1 (no ENFORCE_SERVICE_ACTIONS): allowed, and a call not listed is logged', () => {
   it('a listed caller is not logged; org-service is not asked about any service', async () => {
+    process.env['SERVICE_CALLERS'] = 'product:driptab'
     expect((await app.post('/api/payments', charge('evt_1', { provider: 'stripe', status: 'succeeded', provider_ref: 'pi_1' }), as('stripe'))).status).toBe(201)
     expect((await app.get('/api/payments', as('driptab'))).status).toBe(200)
     expect(notListed()).toEqual([])
@@ -62,10 +63,16 @@ describe('stage 1 (no ENFORCE_SERVICE_ACTIONS): allowed, and a call not listed i
     const res = await app.post('/api/payments', charge('k-billing'), as('billing'))
     expect(res.status).toBe(201)
     expect(notListed()).toEqual([{ level: 'warn', event: 'service_call_not_listed', service: 'pay', caller: 'billing', action: 'payment.charge', route: 'POST /api/payments', org_id: orgId, enforced: false }])
-    // driptab may read, not charge
+    // a product may read, not charge
+    process.env['SERVICE_CALLERS'] = 'product:driptab'
     expect((await app.post('/api/payments', charge('k-driptab'), as('driptab'))).status).toBe(201)
     expect(notListed()[1]).toMatchObject({ caller: 'driptab', action: 'payment.charge' })
     expect(restore.calls.permissions).toBe(0)
+  })
+
+  it('a product the realm has not mapped to `product` is logged even for a read (and still allowed)', async () => {
+    expect((await app.get('/api/payments', as('driptab'))).status).toBe(200)
+    expect(notListed()).toEqual([expect.objectContaining({ caller: 'driptab', action: 'payment.read', enforced: false })])
   })
 
   it('people are untouched: asked of org-service as before, never logged', async () => {
@@ -78,7 +85,8 @@ describe('stage 1 (no ENFORCE_SERVICE_ACTIONS): allowed, and a call not listed i
 describe('ENFORCE_SERVICE_ACTIONS=1: a call not listed is 403 service_not_allowed, and nothing is written', () => {
   beforeEach(() => { process.env['ENFORCE_SERVICE_ACTIONS'] = '1' })
 
-  it('driptab reads, and is refused a charge, a link and a refund; billing is refused a read', async () => {
+  it('a mapped product (driptab) reads, and is refused a charge, a link and a refund; billing is refused a read', async () => {
+    process.env['SERVICE_CALLERS'] = 'product:driptab'
     expect((await app.get('/api/payments', as('driptab'))).status).toBe(200)
     const refused = await app.post('/api/payments', charge('k-driptab'), as('driptab'))
     expect(refused.status).toBe(403)
@@ -95,6 +103,13 @@ describe('ENFORCE_SERVICE_ACTIONS=1: a call not listed is 403 service_not_allowe
     ])
     // the one question org-service got was the owner's read in stored(); never one about a service
     expect(restore.calls.permissions).toBe(1)
+  })
+
+  it('`product` matches only what the realm maps to it: not driptab unmapped, not a client called product or product-service', async () => {
+    for (const sub of ['driptab', 'product', 'product-service']) expect((await app.get('/api/payments', as(sub))).status, sub).toBe(403)
+    process.env['SERVICE_CALLERS'] = 'product:driptab,product:tallyroll-api'
+    for (const sub of ['driptab', 'tallyroll-api']) expect((await app.get('/api/payments', as(sub))).status, sub).toBe(200)
+    for (const sub of ['product', 'product-service', 'quillpath-api']) expect((await app.get('/api/payments', as(sub))).status, sub).toBe(403)
   })
 
   it('a realm whose stripe client has another id names it in SERVICE_CALLERS; `<name>-service` needs no entry', async () => {

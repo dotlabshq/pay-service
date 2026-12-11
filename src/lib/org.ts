@@ -46,12 +46,15 @@ export const PAY_APP = 'pay'
  * - stripe (stripe-service, `webhook.ts` and `lib/refunds.ts`): reads a payment
  *   and the customer's payments, records a charge's outcome, links it to its
  *   invoice, records the provider's refunds.
- * - driptab (driptab's api, `app.ts`, the billing page and its refund check):
- *   lists a customer's payments.
+ * - `product`: the realm's product backend, a role and not a name. pay serves
+ *   every product, so no product is named here; the realm maps the role to its
+ *   clients, `SERVICE_CALLERS=product:driptab` (several: repeat the entry), and
+ *   without a mapping it matches nobody. Today: driptab's api (`app.ts`, the
+ *   billing page and its refund check) lists a customer's payments.
  */
 export const PAY_ACTIONS = {
   // Listing and reading payments.
-  'payment.read': { min_role: 'viewer', access: 'read', services: ['stripe', 'driptab'] },
+  'payment.read': { min_role: 'viewer', access: 'read', services: ['stripe', 'product'] },
   // Charging: records money collected. Idempotent by key, but it writes.
   'payment.charge': { min_role: 'member', access: 'write', services: ['stripe'] },
   // Saying which invoice a payment settles, when it was recorded before the invoice was known. Once.

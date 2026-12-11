@@ -21,6 +21,7 @@ image = "ghcr.io/dotlabshq/pay-service:0.1.0"
 #     public half goes in auth's AUTH_SERVICE_KEYS). Needs AUTH_ISSUER. Set, the secret is not used.
 #   PAY_SERVICE_CLIENT_SECRET — else, its secret at auth-service (`pay:<secret>` in AUTH_SERVICE_CLIENTS there).
 #   PAY_SERVICE_CLIENT_ID (default pay). PAY_PERMISSION_CACHE_SECONDS (15) is optional.
-# Service callers (1.4.0, ADR 0013 D6): PAY_ACTIONS names who may call each action as themselves (stripe; driptab reads).
+# Service callers (1.4.0, ADR 0013 D6): PAY_ACTIONS names who may call each action as themselves (stripe; `product`, the realm's product backend, reads).
+#   A product calls as `product` only when mapped: SERVICE_CALLERS=product:<its client id> (driptab: product:driptab).
 #   SERVICE_CALLERS — `<name>:<client id>,…` when a caller's client id is neither its name nor `<name>-service`.
 #   ENFORCE_SERVICE_ACTIONS — `1` refuses an unlisted service call (403); unset logs `service_call_not_listed`.

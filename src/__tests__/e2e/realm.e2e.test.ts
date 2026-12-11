@@ -51,7 +51,8 @@ import { createApp as createCustomers, registerDefinitions as customersDefinitio
 import { orgAccess as customersOrgAccess } from '../../../../customers-service/src/lib/org.js'
 import { createApp as createPay, registerDefinitions as payDefinitions } from '../../app.js'
 import { orgAccess as payOrgAccess } from '../../lib/org.js'
-import { payFoldbase } from '../../lib/foldbase.js'
+import { payFoldbase, registerDefinitionsWithRetry } from '../../lib/foldbase.js'
+import { readiness } from '../../lib/ready.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const ISSUER = 'https://auth.e2e.test'
@@ -91,6 +92,8 @@ let testFbToken: () => Promise<string>
 /** What pay's own foldbase wiring said, per pay instance. */
 const payFbLog: Record<string, string[]> = { secret: [], key: [] }
 let payFbMode: Record<string, string> = {}
+let readyBefore = true
+let readyRegistered = false
 let apps: Record<string, { fetch: (r: Request) => Response | Promise<Response> }>
 const rawFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: testFbToken, tenant }).withAuth({ uid: 'e2e', role: 'admin' })
 
@@ -209,6 +212,10 @@ beforeAll(async () => {
   const payKeyOrg = payOrgAccess('http://org.test', payKeyEnv, router)
   const payKeyFb = payFoldbase(payKeyOrg.tokens, payKeyEnv, (l) => payFbLog['key']!.push(l))
   payFbMode = { secret: payFb.mode, key: payKeyFb.mode }
+  // as index.ts boots: not ready until the projections are registered through the JWKS-only foldbase
+  const payKeyReady = readiness({ service: 'pay-service', waiting_for: 'its projections are not registered with foldbase yet' })
+  readyBefore = payKeyReady.ready
+  readyRegistered = await registerDefinitionsWithRetry(payKeyFb.fb, { ready: payKeyReady, attempts: 3, delay_ms: 50, log: () => {} })
 
   const iamOrg = iamOrgAccess(process.env, router)!
   const custOrg = customersOrgAccess('http://org.test', process.env, router)
@@ -218,7 +225,7 @@ beforeAll(async () => {
     'org.test': createOrg(orgFb),
     'customers.test': createCustomers(custFb, 'http://org.test', { org: custOrg }),
     'pay.test': createPay(payFb.fb, 'http://org.test', 'http://customers.test', { org: payOrg }),
-    'pay-key.test': createPay(payKeyFb.fb, 'http://org.test', 'http://customers.test', { org: payKeyOrg }),
+    'pay-key.test': createPay(payKeyFb.fb, 'http://org.test', 'http://customers.test', { org: payKeyOrg, ready: payKeyReady }),
   }
   ;(globalThis as Record<string, unknown>)['__e2e'] = { iamOrg, custOrg, payOrg, payKeyOrg }
 }, 60_000)
@@ -517,6 +524,11 @@ describe('10. pay\'s foldbase token comes from auth: with its client secret, and
     expect(handlers().payKeyOrg.tokens!.method).toBe('private_key_jwt')
     expect(payFbMode['key']).toBe('auth')
     expect(payFbLog['key']).toEqual(['pay-service: foldbase token from auth-service (audience foldbase, private_key_jwt)'])
+    // it booted not ready, registered its projections with its own foldbase token, and is ready
+    expect(readyBefore).toBe(false)
+    expect(readyRegistered).toBe(true)
+    expect((await call('pay-key.test', 'GET', '/readyz')).status).toBe(200)
+    expect((await call('pay-key.test', 'GET', '/healthz')).body).toEqual({ ok: true, service: 'pay-service', ready: true })
     const before = serviceTokenAsks.length
     // bob charges through the key-pair pay; the payment is in the same organization's tenant
     const made = await payKey('POST', '/payments', { token: P.bob.session, org: 'acme', body: charge('e2e-key-pair') })
@@ -530,11 +542,13 @@ describe('10. pay\'s foldbase token comes from auth: with its client secret, and
     expect(stripePaid.status).toBe(201)
     expect((await payKey('PUT', `/payments/${stripePaid.body['payment']['id']}/refunds/stripe:re_key`, { token: svc.body['token'], org: A.id, body: { amount_cents: 100, currency: 'EUR', status: 'succeeded' } })).status).toBe(200)
 
-    const asks = serviceTokenAsks.slice(before).filter((a) => a['client_id'] === 'pay' && a['audience'] === 'foldbase')
-    expect(asks).toHaveLength(1) // asked once, then cached
+    // asked once, at boot (the projections), with the assertion; the token is cached, so nothing new since
+    expect(serviceTokenAsks.slice(before).filter((a) => a['client_id'] === 'pay' && a['audience'] === 'foldbase')).toEqual([])
+    const asks = serviceTokenAsks.filter((a) => a['client_id'] === 'pay' && a['audience'] === 'foldbase' && 'client_assertion' in a)
+    expect(asks).toHaveLength(1)
     expect(asks[0]).toMatchObject({ ...PAY_FB_ASK, client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer' })
     expect(asks[0]!['client_secret']).toBeUndefined()
-    expect(JSON.stringify(serviceTokenAsks.slice(before))).not.toContain(CLIENT_SECRETS.pay)
+    expect(JSON.stringify(asks)).not.toContain(CLIENT_SECRETS.pay)
     expect(decode(asks[0]!['client_assertion'] as string)).toMatchObject({ iss: 'pay', sub: 'pay', aud: ISSUER })
     expect(decode(await handlers().payKeyOrg.tokens!.for('foldbase')())).toMatchObject({ sub: 'pay', type: 'service', aud: 'foldbase', iss: ISSUER })
   })

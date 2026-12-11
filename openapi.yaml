@@ -39,7 +39,8 @@ info:
 
     **A service calling as itself** (`type: service`, 1.4.0) is not asked of
     org-service: each action names the services that may call it (`services` in
-    the manifest: stripe for all four, driptab for `payment.read`). Unlisted calls
+    the manifest: stripe for all four; `product`, the realm's product backend
+    mapped by `SERVICE_CALLERS=product:<client id>`, for `payment.read`). Unlisted calls
     are allowed and logged in 1.4.0; with `ENFORCE_SERVICE_ACTIONS=1` they get
     403 `forbidden` with `reason: service_not_allowed` and `permission`.
 

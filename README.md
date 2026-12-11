@@ -46,7 +46,8 @@ The mounts follow workspace ADR 0003:
 | Mount | What | Published |
 |---|---|---|
 | `/api` | the API | at `/v1/pay`; the gateway replaces the prefix |
-| `/healthz` | liveness | never; internal network only |
+| `/healthz` | liveness: 200 while the process runs; `ready: true\|false` (1.4.0) | never; internal network only |
+| `/readyz` | readiness (1.4.0): 200 once the projections are registered with foldbase, else `503 not_ready` with `Retry-After`. Until then the API answers the same 503 | never; internal network only |
 
 `/ui` (pages) and `/_` (service to service) are the other two mounts; this
 service has neither. The API is also still mounted at the **root and under
@@ -93,13 +94,16 @@ proves who is calling and `requireOrg` (from `@baseworks/org`) resolves
 
   | Action | Services that may call it as themselves | Why (the callers' code, 2026-12-11) |
   |---|---|---|
-  | `payment.read` | `stripe`, `driptab` | stripe reads a payment and a customer's payments (webhook, refunds); driptab's billing page and refund check list a customer's payments |
+  | `payment.read` | `stripe`, `product` | stripe reads a payment and a customer's payments (webhook, refunds); a product backend lists a customer's payments (today driptab's billing page and refund check) |
   | `payment.charge` | `stripe` | stripe records the outcome of a charge it saw |
   | `payment.link_invoice` | `stripe` | stripe links a payment to its invoice |
   | `payment.refund_record` | `stripe` | stripe records a refund made at Stripe |
 
   A name matches the caller's `sub` (its client id at auth) when it is the same, when it is the name with `-service`
-  (`stripe-service`), or when the realm maps it: `SERVICE_CALLERS=stripe:<client id>,…`. **1.4.0 does not refuse**: a
+  (`stripe-service`), or when the realm maps it: `SERVICE_CALLERS=stripe:<client id>,…`. **`product`** is a role, not
+  a name: pay serves every product, so the realm says which clients are its product backends,
+  `SERVICE_CALLERS=product:driptab` (several: repeat the entry); it matches nothing else, not even a client called
+  `product` or `product-service`. **1.4.0 does not refuse**: a
   service call the list does not name is allowed and logged as one JSON line
   `{"level":"warn","event":"service_call_not_listed","service":"pay","caller":…,"action":…,"route":…,"org_id":…,"enforced":false}`,
   so a realm sees its real callers first. `ENFORCE_SERVICE_ACTIONS=1` makes it `403 { error: "forbidden", reason:

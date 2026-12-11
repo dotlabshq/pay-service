@@ -2,6 +2,7 @@ import { FoldBase } from '@baseworks/foldbase'
 import { EnvVarSource } from '@baseworks/sdk'
 import { foldbaseToken, type FoldbaseTokenMode, type ServiceTokens } from '@baseworks/auth/service-token'
 import { registerDefinitions } from '../app.js'
+import type { Readiness } from './ready.js'
 
 /**
  * pay's foldbase client (workspace ADR 0013, stage 1).
@@ -31,10 +32,12 @@ export function payFoldbase(tokens: ServiceTokens | null, env: Record<string, st
  * Register the projections and policies with foldbase, retrying until it
  * works: foldbase may not be up yet, and with a token from auth neither may
  * auth be (a realm starts in no fixed order). Never throws and never blocks
- * the boot; until it succeeds, routes that read a projection answer errors.
+ * the boot. Until it succeeds `opts.ready` stays not ready: the API answers
+ * `503 not_ready` with `Retry-After`, `/readyz` too, and `/healthz` says
+ * `ready: false`; on success it is marked ready.
  * The wait between tries doubles from `delay_ms` up to `max_delay_ms`.
  */
-export async function registerDefinitionsWithRetry(fb: FoldBase, opts: { attempts?: number; delay_ms?: number; max_delay_ms?: number; log?: (m: string) => void; register?: (fb: FoldBase) => Promise<void> } = {}): Promise<boolean> {
+export async function registerDefinitionsWithRetry(fb: FoldBase, opts: { attempts?: number; delay_ms?: number; max_delay_ms?: number; log?: (m: string) => void; register?: (fb: FoldBase) => Promise<void>; ready?: Readiness } = {}): Promise<boolean> {
   const attempts = opts.attempts ?? Infinity
   const log = opts.log ?? ((m) => console.log(m))
   const register = opts.register ?? registerDefinitions
@@ -42,6 +45,7 @@ export async function registerDefinitionsWithRetry(fb: FoldBase, opts: { attempt
   for (let i = 1; i <= attempts; i++) {
     try {
       await register(fb)
+      opts.ready?.markReady()
       log(`pay-service: projections registered with foldbase${i > 1 ? ` (attempt ${i})` : ''}`)
       return true
     } catch (err) {

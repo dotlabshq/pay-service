@@ -6,6 +6,7 @@ import { PROJECTIONS, POLICIES } from '@baseworks/pay/projections'
 import { payRouter } from './routes/pay.js'
 import { orgAccess, type OrgAccess } from './lib/org.js'
 import { StoreError, createStore } from './store.js'
+import { alwaysReady, type Readiness } from './lib/ready.js'
 
 export async function registerDefinitions(fb: FoldBase): Promise<void> {
   for (const p of PROJECTIONS) await fb.putProjection(p.def)
@@ -36,11 +37,15 @@ const onError = (err: Error, c: Context) => {
  *  (membership, and what the caller may do: `opts.org` is built from the same
  *  address unless a test hands one in); `customersBaseUrl` = customers-service
  *  (customer resolution). */
-export function createApp(fb: FoldBase, orgBaseUrl: string, customersBaseUrl: string, opts: { org?: OrgAccess; invoiceBaseUrl?: string } = {}): Hono {
+export function createApp(fb: FoldBase, orgBaseUrl: string, customersBaseUrl: string, opts: { org?: OrgAccess; invoiceBaseUrl?: string; ready?: Readiness } = {}): Hono {
   const store = createStore(fb)
   const org = opts.org ?? orgAccess(orgBaseUrl)
+  // Without one, the caller registered the projections before building the app.
+  const ready = opts.ready ?? alwaysReady('pay-service')
   const app = new Hono()
-  app.get('/healthz', (c) => c.json({ ok: true, service: 'pay-service' }))
+  // Liveness: 200 while the process runs, and whether it is ready yet. Readiness: /readyz, 503 until ready.
+  app.get('/healthz', (c) => c.json({ ok: true, service: 'pay-service', ready: ready.ready }))
+  app.get('/readyz', (c) => ready.readyz(c))
 
   // The mounts (workspace ADR 0003):
   //
@@ -77,7 +82,7 @@ export function createApp(fb: FoldBase, orgBaseUrl: string, customersBaseUrl: st
     }
   }
 
-  const router = payRouter(store, orgBaseUrl, customersBaseUrl, org, opts.invoiceBaseUrl)
+  const router = payRouter(store, orgBaseUrl, customersBaseUrl, org, opts.invoiceBaseUrl, ready)
 
   const api = new Hono()
   api.get('/.well-known/service', manifest)

@@ -8,6 +8,7 @@ import { documentDate, DocumentDateError } from '@baseworks/core/document-date'
 import { auditOf, requireAuth } from '../lib/auth.js'
 import { permit, type OrgAccess } from '../lib/org.js'
 import { readInvoice } from '../lib/invoice.js'
+import { alwaysReady, type Readiness } from '../lib/ready.js'
 import type { PaymentFields } from '@baseworks/pay'
 import { StoreError, type Store } from '../store.js'
 
@@ -84,8 +85,10 @@ function fail(err: unknown): never {
  * Charges resolve and snapshot the customer against customers-service, with
  * the realm token this request ran on, never the raw Authorization header.
  */
-export function payRouter(store: Store, orgBaseUrl: string, customersBaseUrl: string, org: OrgAccess, invoiceBaseUrl?: string) {
+export function payRouter(store: Store, orgBaseUrl: string, customersBaseUrl: string, org: OrgAccess, invoiceBaseUrl?: string, ready: Readiness = alwaysReady('pay-service')) {
   const app = new Hono()
+  // Every route here reads or writes foldbase: until the projections are registered, 503 not_ready (never a 500).
+  app.use('*', ready.gate())
   app.use('*', requireAuth)
   app.use('*', requireOrg({ base_url: orgBaseUrl }))
 

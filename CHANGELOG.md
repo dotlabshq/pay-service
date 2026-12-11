@@ -21,11 +21,15 @@ carries `services`). Only without `FOLDBASE_TOKEN`: auth-service 2.9.0 or later 
   foldbase without auth, as before.
 - **Boot.** The projections are registered with foldbase in the background, retried (1 s doubling to 30 s) until it
   works, instead of awaited before serving: a realm starts in no fixed order and auth may not be up yet. Until then
-  routes that read a projection answer errors; nothing is written.
+  the API answers `503 { error: "not_ready" }` with `Retry-After: 5`, never a 500. `/healthz` stays 200 (liveness;
+  a platform must not restart a service that waits for auth) and adds `ready: true|false`; the new `/readyz` answers
+  200 when ready and the same 503 before.
 - **Service callers (ADR 0013 D6).** A service calling as itself is no longer passed on every route. Each action in
-  `PAY_ACTIONS` names who may: `payment.read` stripe and driptab, `payment.charge`, `payment.link_invoice` and
+  `PAY_ACTIONS` names who may: `payment.read` stripe and `product`, `payment.charge`, `payment.link_invoice` and
   `payment.refund_record` stripe. pay decides it locally, asking nobody. A name matches the caller's client id, the
-  name with `-service`, or a realm mapping `SERVICE_CALLERS=<name>:<client id>,…`. **Stage 1:** a call the list does
+  name with `-service`, or a realm mapping `SERVICE_CALLERS=<name>:<client id>,…`. `product` is the realm's product
+  backend, a role: it matches only what the realm maps to it (`SERVICE_CALLERS=product:driptab`), so a realm whose
+  product reads payments as itself adds that entry (until then its calls are logged). **Stage 1:** a call the list does
   not name is still allowed, and logged as one JSON line `event: service_call_not_listed` (`caller`, `action`,
   `route`, `org_id`). `ENFORCE_SERVICE_ACTIONS=1` refuses it: `403 { error: "forbidden", reason:
   "service_not_allowed", permission }`. 2.0 refuses by default. The manifest sent to org-service carries the same

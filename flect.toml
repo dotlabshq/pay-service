@@ -8,9 +8,19 @@ image = "ghcr.io/dotlabshq/pay-service:0.1.0"
 # idempotent by the caller's idempotency key. Built-in providers: manual + mock;
 # real gateways (Stripe, …) plug in as more providers.
 [env]
-# FOLDBASE_SERVICE_URL, FOLDBASE_TOKEN — injected at deploy.
+# FOLDBASE_SERVICE_URL — injected at deploy.
+# FOLDBASE_TOKEN — DEPRECATED (1.4.0, removed in 2.0): a fixed foldbase token. Unset, pay asks auth-service for a
+#   token for audience `foldbase` with its credential below (auth: AUTH_SERVICE_AUDIENCES=foldbase=…,pay; foldbase
+#   0.6.0 with FOLDBASE_JWKS_URI). Set, it is used as before and the boot logs a deprecation line.
 # ORG_SERVICE_URL, CUSTOMERS_SERVICE_URL — injected via service bindings.
 # INVOICE_SERVICE_URL (optional) — invoice-service, to show the invoice a payment settles.
 # AUTH_URL, AUTH_JWKS_URI, AUTH_ISSUER, AUTH_AUDIENCE — the realm's auth-service (bwt_ exchange, token verification).
-# PAY_SERVICE_CLIENT_SECRET — this service's secret at auth-service (`pay:<secret>` in AUTH_SERVICE_CLIENTS there);
-#   with it the service registers its actions with org-service. PAY_PERMISSION_CACHE_SECONDS (15) is optional.
+#   JWT_SECRET is not read (ES256 only).
+# One credential at auth, for every call pay makes as itself (org registration, its foldbase token):
+#   SERVICE_PRIVATE_KEY — (1.4.0) its key pair's private half (method B; `keygen service pay` in auth-service; the
+#     public half goes in auth's AUTH_SERVICE_KEYS). Needs AUTH_ISSUER. Set, the secret is not used.
+#   PAY_SERVICE_CLIENT_SECRET — else, its secret at auth-service (`pay:<secret>` in AUTH_SERVICE_CLIENTS there).
+#   PAY_SERVICE_CLIENT_ID (default pay). PAY_PERMISSION_CACHE_SECONDS (15) is optional.
+# Service callers (1.4.0, ADR 0013 D6): PAY_ACTIONS names who may call each action as themselves (stripe; driptab reads).
+#   SERVICE_CALLERS — `<name>:<client id>,…` when a caller's client id is neither its name nor `<name>-service`.
+#   ENFORCE_SERVICE_ACTIONS — `1` refuses an unlisted service call (403); unset logs `service_call_not_listed`.

@@ -81,15 +81,30 @@ proves who is calling and `requireOrg` (from `@baseworks/org`) resolves
   `502 authz_unavailable`, never yes.
 - The manifest's actions: `payment.read` (min role `viewer`, access `read`),
   `payment.charge` and `payment.link_invoice` (min role `member`, access `write`), `payment.refund_record` (min role
-  `admin`, access `write`; a service records provider refunds without being asked). A read-only credential
+  `admin`, access `write`). Each also names the services that may call it as themselves (`services`, below). A read-only credential
   (a read API token, a read agent, a read organization key) can read and never
   charge; org-service answers for the credential, not only for the role.
 - A permission answer is remembered for `PAY_PERMISSION_CACHE_SECONDS` (15)
   under `credentialKey(principal)`: a person's session, the same person's API
   token and their agent never share an answer.
-- A **service** token (stripe-service) is a realm caller acting as itself: it is
-  not asked about, as in customers-service. Which services may do what is not
-  narrowed yet (an open item of the realm).
+- A **service** token is a realm caller acting as itself (1.4.0, workspace ADR 0013 D6). org-service is not asked
+  about it; pay checks it against its own manifest, `PAY_ACTIONS[action].services`, locally
+  (`@baseworks/auth/service-callers`):
+
+  | Action | Services that may call it as themselves | Why (the callers' code, 2026-12-11) |
+  |---|---|---|
+  | `payment.read` | `stripe`, `driptab` | stripe reads a payment and a customer's payments (webhook, refunds); driptab's billing page and refund check list a customer's payments |
+  | `payment.charge` | `stripe` | stripe records the outcome of a charge it saw |
+  | `payment.link_invoice` | `stripe` | stripe links a payment to its invoice |
+  | `payment.refund_record` | `stripe` | stripe records a refund made at Stripe |
+
+  A name matches the caller's `sub` (its client id at auth) when it is the same, when it is the name with `-service`
+  (`stripe-service`), or when the realm maps it: `SERVICE_CALLERS=stripe:<client id>,…`. **1.4.0 does not refuse**: a
+  service call the list does not name is allowed and logged as one JSON line
+  `{"level":"warn","event":"service_call_not_listed","service":"pay","caller":…,"action":…,"route":…,"org_id":…,"enforced":false}`,
+  so a realm sees its real callers first. `ENFORCE_SERVICE_ACTIONS=1` makes it `403 { error: "forbidden", reason:
+  "service_not_allowed", permission }`; pay 2.0 refuses by default. Rules about data are unchanged: only a service may
+  assert a provider's outcome or record a provider's refund.
 - Customers are resolved against customers-service with the **realm token** this
   request ran on (`c.get('realm_token')`), never the raw `Authorization`
   header: a `bwt_` token does not travel past this service.
@@ -226,14 +241,18 @@ id.
 
 | Variable | Meaning |
 |---|---|
-| `FOLDBASE_SERVICE_URL`, `FOLDBASE_TOKEN` | the shared foldbase (injected at deploy) |
+| `FOLDBASE_SERVICE_URL` | the shared foldbase (injected at deploy) |
+| `FOLDBASE_TOKEN` | **deprecated (1.4.0), removed in 2.0.** A fixed foldbase token. Set: used as before, and the boot logs one deprecation line. Unset: pay asks auth for a token for audience `foldbase` with its own credential (below), renewed before it ends; auth must list pay in `AUTH_SERVICE_AUDIENCES=foldbase=…,pay` (auth-service 2.9.0 or later) and foldbase must verify through auth's JWKS (`FOLDBASE_JWKS_URI`, foldbase 0.6.0). Neither a token nor a credential: no token, for a foldbase without auth |
 | `ORG_SERVICE_URL` | org-service's own address, not a gateway's: membership, permissions, registration |
 | `CUSTOMERS_SERVICE_URL` | customers-service, to resolve the customer of a charge |
 | `INVOICE_SERVICE_URL` | invoice-service, to show the invoice a payment settles (optional: unset, payments answer `invoice_unavailable`) |
 | `AUTH_URL` | auth-service's API: accepts `bwt_` API tokens (the exchange) and issues this service's own token |
-| `AUTH_JWKS_URI`, `AUTH_ISSUER`, `AUTH_AUDIENCE` | verify realm tokens; `JWT_SECRET` is the legacy shared secret, accepted while set |
-| `PAY_SERVICE_CLIENT_ID` | the name it registers as and calls as; default `pay` |
-| `PAY_SERVICE_CLIENT_SECRET` | its secret at auth-service; add `pay:<secret>` to `AUTH_SERVICE_CLIENTS` there |
+| `AUTH_JWKS_URI`, `AUTH_ISSUER`, `AUTH_AUDIENCE` | verify realm tokens (ES256 only since `@baseworks/auth` 3.0; `JWT_SECRET` is not read) |
+| `PAY_SERVICE_CLIENT_ID` | its client id at auth: the name it registers as and calls as; default `pay` |
+| `SERVICE_PRIVATE_KEY` | (1.4.0) its key pair's private half (method B, workspace ADR 0013 D4): EC P-256, PKCS#8 PEM or base64 of it, from `keygen service pay` in auth-service, whose public half goes in auth's `AUTH_SERVICE_KEYS`. Set, the secret below is not sent. Needs `AUTH_ISSUER` |
+| `PAY_SERVICE_CLIENT_SECRET` | its secret at auth-service (method A); add `pay:<secret>` to `AUTH_SERVICE_CLIENTS` there. The one credential for every call pay makes as itself: org registration and its foldbase token |
+| `SERVICE_CALLERS` | (1.4.0) `<name>:<client id>,…` when a calling service's client id in this realm is neither its name nor `<name>-service`; the same value in every service |
+| `ENFORCE_SERVICE_ACTIONS` | (1.4.0) `1`: refuse a service call `PAY_ACTIONS` does not list (403). Unset: allow and log `service_call_not_listed` |
 | `PAY_PERMISSION_CACHE_SECONDS` | how long a permission answer is kept; default 15 |
 | `APP_PUBLIC_URL` | the origin reported at registration; default `pay-service` |
 | `PORT` | default 3000 |
@@ -256,7 +275,11 @@ needs). `just build-docker <tag>` in this repo builds the standalone image
 and customers-service stood in for) and the **realm e2e**
 (`src/__tests__/e2e/`): real auth, iam, org, customers and pay in one process
 over one foldbase, with a person's session, a `bwt_` API token, an agent, an
-organization key and a service calling pay through the real exchange.
+organization key and a service calling pay through the real exchange. Since 1.4.0 that foldbase (the Go binary)
+verifies through auth's JWKS only (`FOLDBASE_REQUIRE_JWKS=1`; auth is also served on a local port for it), and pay has
+no `FOLDBASE_TOKEN`: it gets its foldbase token from auth, once with its client secret and once (a second pay) with a
+key pair, and foldbase refuses a realm-audience token and an HS256 one. The unit suite verifies tokens through a local
+JWKS (`@baseworks/auth/testing`); its foldbase still runs on its own HS256 secret (foldbase's standalone mode).
 
 ## Deferred
 

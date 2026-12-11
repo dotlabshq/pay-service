@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.4.0
+
+Workspace ADR 0013, step 3, stage 1: no shared secret in pay, its foldbase token from auth, and service callers named
+per action. A minor: every setting a running realm has keeps working; what is deprecated goes in 2.0.
+
+**Needs:** `@baseworks/auth` 3.0 (realm tokens are verified through `AUTH_JWKS_URI` only; `JWT_SECRET` is not read, as
+in every realm already signed by auth-service with `AUTH_SIGNING_KEY`); org-service 0.12 or later (the manifest now
+carries `services`). Only without `FOLDBASE_TOKEN`: auth-service 2.9.0 or later listing pay for the foldbase audience
+(`AUTH_SERVICE_AUDIENCES=foldbase=…,pay`), and foldbase 0.6.0 verifying through auth's JWKS (`FOLDBASE_JWKS_URI`,
+`FOLDBASE_JWT_ISSUER`). Only with `SERVICE_PRIVATE_KEY`: auth-service 2.10.0 with pay's public key in `AUTH_SERVICE_KEYS`.
+
+- **Identity.** pay's own token (registering with org-service) comes from `serviceIdentity()` in
+  `@baseworks/auth/service-token`: `SERVICE_PRIVATE_KEY` (a key pair, method B) when set, else
+  `PAY_SERVICE_CLIENT_SECRET` (method A), as before. The `JWT_SECRET` fallback that signed pay's token locally is gone
+  (removed from `@baseworks/auth` in 3.0); nothing in pay's code reads `JWT_SECRET` (a test checks).
+- **foldbase token.** `FOLDBASE_TOKEN` is **deprecated**: set, it is used as before and the boot logs one line saying
+  so. Unset, pay asks auth for a token for audience `foldbase` with the same credential, per request through the
+  foldbase client and renewed before it ends (five minutes at most). Neither a token nor a credential: no token, for a
+  foldbase without auth, as before.
+- **Boot.** The projections are registered with foldbase in the background, retried (1 s doubling to 30 s) until it
+  works, instead of awaited before serving: a realm starts in no fixed order and auth may not be up yet. Until then
+  routes that read a projection answer errors; nothing is written.
+- **Service callers (ADR 0013 D6).** A service calling as itself is no longer passed on every route. Each action in
+  `PAY_ACTIONS` names who may: `payment.read` stripe and driptab, `payment.charge`, `payment.link_invoice` and
+  `payment.refund_record` stripe. pay decides it locally, asking nobody. A name matches the caller's client id, the
+  name with `-service`, or a realm mapping `SERVICE_CALLERS=<name>:<client id>,…`. **Stage 1:** a call the list does
+  not name is still allowed, and logged as one JSON line `event: service_call_not_listed` (`caller`, `action`,
+  `route`, `org_id`). `ENFORCE_SERVICE_ACTIONS=1` refuses it: `403 { error: "forbidden", reason:
+  "service_not_allowed", permission }`. 2.0 refuses by default. The manifest sent to org-service carries the same
+  `services`, so the registry shows the rule. Rules about data are unchanged.
+- **Removed in 2.0** (not now): `FOLDBASE_TOKEN`; allowing an unlisted service call.
+- Tests: tokens are ES256, verified through a local JWKS (`@baseworks/auth/testing`); the realm e2e boots foldbase
+  0.6.0 with `FOLDBASE_REQUIRE_JWKS=1` against the real auth-service and gives pay no `FOLDBASE_TOKEN`: pay reads and
+  writes with a token from auth, once on a client secret and once on a key pair, and foldbase refuses a realm-audience
+  token and an HS256 one.
+
 ## 1.3.1
 
 - Security: hono 4.13.24, @hono/node-server 1.19.19; advisories GHSA-h7mg-cq63-vhpq (RegExpRouter skips wildcard middleware), GHSA-4m76-xfj5-7975 (`mount()` bypass), GHSA-46wx-v44x-9hh2, GHSA-4h7h-rv7c-7m2v, GHSA-hxh3-vqpv-xpqv, GHSA-5r4p-p66f-jhc7, GHSA-3gg2-335m-rxc6 (hono); GHSA-jpvv-r467-5p4w (@hono/node-server, backslash as a path separator). No API change; a request whose path holds a raw backslash is now answered 400.

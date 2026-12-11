@@ -11,6 +11,17 @@
  * is generated here: no `.env*` file is read, no running service or dev data is
  * touched.
  *
+ * foldbase too has no secret (workspace ADR 0013, pay 1.4.0): the Go binary
+ * (0.6.0) verifies tokens through auth-service's JWKS only
+ * (`FOLDBASE_REQUIRE_JWKS=1`), and auth-service is also served on a real local
+ * port so foldbase can fetch it. pay is given no `FOLDBASE_TOKEN`: its foldbase
+ * client is built by its own `payFoldbase()` and asks auth for a token for
+ * audience `foldbase` with its client secret (scenarios 1–9) and, in a second
+ * pay, with a key pair (`AUTH_SERVICE_KEYS` + `SERVICE_PRIVATE_KEY`, scenario
+ * 10). Scenario 11 shows foldbase refusing a realm-audience token and an HS256
+ * one. The other services' foldbase clients use the test's own client
+ * (`e2e-services`), also through auth.
+ *
  * What is NOT driven: a browser sign-in. A person "signs in" by auth-service
  * being told the identity the way it tells iam after an OIDC callback, and the
  * session token is minted by auth-service's own mint function. From there every
@@ -19,13 +30,16 @@
  */
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { generateKeyPairSync, randomBytes } from 'node:crypto'
+import { createPublicKey, generateKeyPairSync, randomBytes } from 'node:crypto'
+import type { AddressInfo } from 'node:net'
+import { serve, type ServerType } from '@hono/node-server'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { FoldBase } from '../../../../foldbase/clients/ts/dist/index.js'
 // @ts-expect-error — plain ESM helper, no types
-import { bootServer, signJwt } from '../../../../foldbase/conformance/harness.mjs'
-import { loadSigningKey, mint } from '@baseworks/auth/identity'
-import { signHs256Jwt, parseJwtPayload } from '@baseworks/auth/jwt'
+import { bootServer } from '../../../../foldbase/conformance/harness.mjs'
+import { parseJwtPayload } from '@baseworks/auth/jwt'
+import { hs256 } from '@baseworks/auth/testing'
+import { serviceToken } from '@baseworks/auth/service-token'
 import { resetAuthExchange, resetAuthVerifier } from '@baseworks/auth/hono'
 import { createApp as createAuth } from '../../../../auth-service/src/app.js'
 import { mintIdentityToken } from '../../../../auth-service/src/lib/mint.js'
@@ -37,12 +51,16 @@ import { createApp as createCustomers, registerDefinitions as customersDefinitio
 import { orgAccess as customersOrgAccess } from '../../../../customers-service/src/lib/org.js'
 import { createApp as createPay, registerDefinitions as payDefinitions } from '../../app.js'
 import { orgAccess as payOrgAccess } from '../../lib/org.js'
+import { payFoldbase } from '../../lib/foldbase.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const FB_SECRET = 'e2e-foldbase-secret-generated-in-test!'
 const ISSUER = 'https://auth.e2e.test'
 const AUDIENCE = 'e2e-realm'
-const CLIENT_SECRETS = { 'auth-service': 's0-' + randomBytes(8).toString('hex'), customers: 's1-' + randomBytes(8).toString('hex'), pay: 's4-' + randomBytes(8).toString('hex'), stripe: 's5-' + randomBytes(8).toString('hex'), iam: 's2-' + randomBytes(8).toString('hex'), e2eapp: 's3-' + randomBytes(8).toString('hex') }
+const CLIENT_SECRETS = { 'auth-service': 's0-' + randomBytes(8).toString('hex'), customers: 's1-' + randomBytes(8).toString('hex'), pay: 's4-' + randomBytes(8).toString('hex'), stripe: 's5-' + randomBytes(8).toString('hex'), iam: 's2-' + randomBytes(8).toString('hex'), e2eapp: 's3-' + randomBytes(8).toString('hex'), 'e2e-services': 's6-' + randomBytes(8).toString('hex') }
+/** pay's key pair (method B): the private half for pay's environment, the public half for auth's `AUTH_SERVICE_KEYS`. */
+const PAY_KEY = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+const PAY_PRIVATE_PEM = PAY_KEY.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string
+const PAY_PUBLIC_B64 = Buffer.from(createPublicKey(PAY_KEY.privateKey).export({ type: 'spki', format: 'pem' }) as string).toString('base64')
 
 class Kv {
   private m = new Map<string, string>()
@@ -57,15 +75,24 @@ type Seen = { host: string; method: string; path: string; authorization: string;
 const traffic: Seen[] = []
 /** Authorization headers carrying an API token that a service sent ONTO another service (never the first hop). */
 const bwtOnward: Seen[] = []
+/** Every request to auth's `/service-token`, never cleared: who asked for which audience, proving itself how. */
+const serviceTokenAsks: Array<Record<string, unknown>> = []
 let inFlight = 0
 const savedEnv = { ...process.env }
 const realFetch = globalThis.fetch
 
 let fbStop: () => Promise<void>
 let fbBase = ''
-let svcToken = ''
+let fbLog: () => string = () => ''
+let authServer: ServerType | undefined
+let authPort = 0
+/** The test's own foldbase token source: client `e2e-services`, audience `foldbase`, asked of auth. */
+let testFbToken: () => Promise<string>
+/** What pay's own foldbase wiring said, per pay instance. */
+const payFbLog: Record<string, string[]> = { secret: [], key: [] }
+let payFbMode: Record<string, string> = {}
 let apps: Record<string, { fetch: (r: Request) => Response | Promise<Response> }>
-const rawFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: svcToken, tenant }).withAuth({ uid: 'e2e', role: 'admin' })
+const rawFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: testFbToken, tenant }).withAuth({ uid: 'e2e', role: 'admin' })
 
 const router = (async (input: string | URL | Request, init?: RequestInit) => {
   const req = new Request(input as never, init)
@@ -75,6 +102,7 @@ const router = (async (input: string | URL | Request, init?: RequestInit) => {
   const body = ['GET', 'HEAD'].includes(req.method) ? '' : await req.clone().text()
   const seen = { host, method: req.method, path: new URL(req.url).pathname, authorization: req.headers.get('authorization') ?? '', body }
   traffic.push(seen)
+  if (host === 'auth.test' && seen.path === '/api/service-token') serviceTokenAsks.push(JSON.parse(body || '{}'))
   // the first hop of a test's request is the outermost router call; anything inside it is one service calling another
   if (inFlight > 0 && seen.authorization.startsWith('Bearer bwt_')) bwtOnward.push(seen)
   inFlight++
@@ -97,6 +125,8 @@ const iam = (m: string, p: string, o?: Parameters<typeof call>[3]) => call('iam.
 const org = (m: string, p: string, o?: Parameters<typeof call>[3]) => call('org.test', m, `/api${p}`, o)
 const cust = (m: string, p: string, o?: Parameters<typeof call>[3]) => call('customers.test', m, `/api${p}`, o)
 const pay = (m: string, p: string, o?: Parameters<typeof call>[3]) => call('pay.test', m, `/api${p}`, o)
+/** The second pay: the same code, its credential a key pair. */
+const payKey = (m: string, p: string, o?: Parameters<typeof call>[3]) => call('pay-key.test', m, `/api${p}`, o)
 
 const decode = (jwt: string) => parseJwtPayload(jwt) as Record<string, any>
 const bearerOf = (s: Seen) => s.authorization.replace(/^Bearer /, '')
@@ -129,12 +159,16 @@ beforeAll(async () => {
     AUTH_SIGNING_KEY: Buffer.from(pemKey()).toString('base64'),
     AUTH_ISSUER: ISSUER, AUTH_AUDIENCE: AUDIENCE, APP_PUBLIC_URL: ISSUER,
     AUTH_SERVICE_CLIENTS: Object.entries(CLIENT_SECRETS).map(([k, v]) => `${k}:${v}`).join(','),
+    // pay may also prove itself with a key (method B); pay and the test's client may ask for foldbase tokens
+    AUTH_SERVICE_KEYS: `pay=${PAY_PUBLIC_B64}`,
+    AUTH_SERVICE_AUDIENCES: 'foldbase=pay,e2e-services',
     AUTH_JWKS_URI: 'http://auth.test/api/.well-known/jwks.json', AUTH_URL: 'http://auth.test/api',
     IAM_SERVICE_URL: 'http://iam.test', ORG_SERVICE_URL: 'http://org.test',
     ORG_ROLE_CACHE_SECONDS: '0', CUSTOMERS_PERMISSION_CACHE_SECONDS: '0', PAY_PERMISSION_CACHE_SECONDS: '0', PAY_SERVICE_CLIENT_SECRET: CLIENT_SECRETS.pay, AUTH_EXCHANGE_CACHE: 'off',
     IAM_VERIFY_CALLERS: 'auth-service', CUSTOMERS_SERVICE_CLIENT_SECRET: CLIENT_SECRETS.customers, IAM_SERVICE_CLIENT_SECRET: CLIENT_SECRETS.iam,
   })
   delete process.env['JWT_SECRET']
+  for (const k of ['FOLDBASE_TOKEN', 'BASEWORKS_TOKEN', 'FOLDBASE_JWT_SECRET', 'SERVICE_PRIVATE_KEY', 'ENFORCE_SERVICE_ACTIONS', 'SERVICE_CALLERS']) delete process.env[k]
   delete process.env['IAM_ORG_TOKEN_ISSUERS']
   delete process.env['ORG_MEMBERSHIP_WRITERS']
   resetRealm(); resetAuthVerifier(); resetAuthExchange()
@@ -142,27 +176,51 @@ beforeAll(async () => {
   vi.spyOn(console, 'warn').mockImplementation(() => {})
   vi.stubGlobal('fetch', router)
 
-  const es = await bootServer({ cmd: './bin/foldbase', dir: resolve(here, '../../../../foldbase/go'), env: { FOLDBASE_AUTH: 'service-jwt', FOLDBASE_JWT_SECRET: FB_SECRET } })
-  fbBase = es.base; fbStop = es.stop
-  svcToken = signJwt({ sub: 'e2e-services', type: 'service' }, FB_SECRET)
-  const fbFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: svcToken, tenant })
+  // auth-service, the real one, also on a real port: foldbase (a Go process) fetches its JWKS from there.
+  const authApp = createAuth({ kv: new Kv() as never })
+  authServer = await new Promise<ServerType>((ok) => { const s = serve({ fetch: authApp.fetch, port: 0, hostname: '127.0.0.1' }, () => ok(s)) })
+  authPort = (authServer.address() as AddressInfo).port
+  // auth answers first: the other services ask it for their foldbase tokens while they boot
+  apps = { 'auth.test': authApp }
+
+  // foldbase 0.6.0 with no secret at all: ES256 through auth's JWKS, HS256 refused.
+  const es = await bootServer({ cmd: './bin/foldbase', dir: resolve(here, '../../../../foldbase/go'), env: {
+    FOLDBASE_AUTH: 'service-jwt',
+    FOLDBASE_JWKS_URI: `http://127.0.0.1:${authPort}/api/.well-known/jwks.json`,
+    FOLDBASE_JWT_ISSUER: ISSUER,
+    FOLDBASE_REQUIRE_JWKS: '1',
+    FOLDBASE_JWT_SECRET: '', JWT_SECRET: '',
+  } })
+  fbBase = es.base; fbStop = es.stop; fbLog = es.log
+  testFbToken = serviceToken({ auth_url: 'http://auth.test/api', client_id: 'e2e-services', client_secret: CLIENT_SECRETS['e2e-services'], audience: 'foldbase', fetch: router })
+  const fbFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: testFbToken, tenant })
 
   const iamFb = fbFor('iam'); await iamDefinitions(iamFb)
   const orgFb = fbFor('org'); await orgDefinitions(orgFb)
   const custFb = fbFor('customers'); await customersDefinitions(custFb)
-  const payFb = fbFor('pay'); await payDefinitions(payFb)
+
+  // pay, wired as index.ts wires it: no FOLDBASE_TOKEN, so its foldbase token comes from auth on its own credential.
+  const payEnv = { ...process.env, FOLDBASE_SERVICE_URL: fbBase }
+  const payOrg = payOrgAccess('http://org.test', payEnv, router)
+  const payFb = payFoldbase(payOrg.tokens, payEnv, (l) => payFbLog['secret']!.push(l))
+  await payDefinitions(payFb.fb)
+  // the second pay: the same, with SERVICE_PRIVATE_KEY (its secret stays set, and is not used)
+  const payKeyEnv = { ...payEnv, SERVICE_PRIVATE_KEY: Buffer.from(PAY_PRIVATE_PEM).toString('base64') }
+  const payKeyOrg = payOrgAccess('http://org.test', payKeyEnv, router)
+  const payKeyFb = payFoldbase(payKeyOrg.tokens, payKeyEnv, (l) => payFbLog['key']!.push(l))
+  payFbMode = { secret: payFb.mode, key: payKeyFb.mode }
 
   const iamOrg = iamOrgAccess(process.env, router)!
   const custOrg = customersOrgAccess('http://org.test', process.env, router)
-  const payOrg = payOrgAccess('http://org.test', process.env, router)
   apps = {
-    'auth.test': createAuth({ kv: new Kv() as never }),
+    'auth.test': authApp,
     'iam.test': createIam(iamFb, { org: iamOrg }),
     'org.test': createOrg(orgFb),
     'customers.test': createCustomers(custFb, 'http://org.test', { org: custOrg }),
-    'pay.test': createPay(payFb, 'http://org.test', 'http://customers.test', { org: payOrg }),
+    'pay.test': createPay(payFb.fb, 'http://org.test', 'http://customers.test', { org: payOrg }),
+    'pay-key.test': createPay(payKeyFb.fb, 'http://org.test', 'http://customers.test', { org: payKeyOrg }),
   }
-  ;(globalThis as Record<string, unknown>)['__e2e'] = { iamOrg, custOrg, payOrg }
+  ;(globalThis as Record<string, unknown>)['__e2e'] = { iamOrg, custOrg, payOrg, payKeyOrg }
 }, 60_000)
 
 afterAll(async () => {
@@ -170,9 +228,11 @@ afterAll(async () => {
   process.env = { ...savedEnv }
   resetRealm(); resetAuthVerifier(); resetAuthExchange()
   await fbStop?.()
+  await new Promise<void>((r) => (authServer ? authServer.close(() => r()) : r()))
 })
 
-const handlers = () => (globalThis as Record<string, any>)['__e2e'] as { iamOrg: { register(): Promise<void> }; custOrg: { register(): Promise<void> }; payOrg: { register(): Promise<void> } }
+type PayOrg = { register(): Promise<void>; tokens: { (aud?: string): Promise<string>; for(aud?: string): () => Promise<string>; method: string } | null }
+const handlers = () => (globalThis as Record<string, any>)['__e2e'] as { iamOrg: { register(): Promise<void> }; custOrg: { register(): Promise<void> }; payOrg: PayOrg; payKeyOrg: PayOrg }
 
 // ── 1 ─────────────────────────────────────────────────────────────────────────
 
@@ -431,5 +491,67 @@ describe('9. a refund made at the provider is recorded on its payment (1.3.0)', 
     expect(events.map((e) => [e.actor, e.payload['refund_id'], e.payload['provider']])).toEqual([
       [`user:${P.dan.id}`, 'manual:e2e', 'manual'], ['service:stripe', 'stripe:re_e2e', 'stripe'], ['service:stripe', 'stripe:re_e2e_2', 'stripe'],
     ])
+  })
+})
+
+// ── 10 ────────────────────────────────────────────────────────────────────────
+
+const PAY_FB_ASK = { client_id: 'pay', audience: 'foldbase' }
+
+describe('10. pay\'s foldbase token comes from auth: with its client secret, and with a key pair', () => {
+  it('the first pay asked with its client secret, for audience foldbase; its token says sub pay, aud foldbase, five minutes', async () => {
+    expect(handlers().payOrg.tokens!.method).toBe('client_secret')
+    expect(payFbMode['secret']).toBe('auth')
+    expect(payFbLog['secret']).toEqual(['pay-service: foldbase token from auth-service (audience foldbase, client_secret)'])
+    // it asked at boot (the projections), with the secret, and everything in 1–9 was read and written with it
+    const asks = serviceTokenAsks.filter((a) => a['client_id'] === 'pay' && a['audience'] === 'foldbase')
+    expect(asks.length).toBeGreaterThanOrEqual(1)
+    expect(asks[0]).toEqual({ ...PAY_FB_ASK, client_secret: CLIENT_SECRETS.pay, expires_in: 300 })
+    const claims = decode(await handlers().payOrg.tokens!.for('foldbase')())
+    expect(claims).toMatchObject({ sub: 'pay', type: 'service', aud: 'foldbase', iss: ISSUER })
+    expect(claims['exp'] - claims['iat']).toBeLessThanOrEqual(300)
+    expect(await payments(A.id)).toHaveLength(6)
+  })
+
+  it('the second pay proves itself with a signed assertion (no secret sent), then reads and writes the same foldbase', async () => {
+    expect(handlers().payKeyOrg.tokens!.method).toBe('private_key_jwt')
+    expect(payFbMode['key']).toBe('auth')
+    expect(payFbLog['key']).toEqual(['pay-service: foldbase token from auth-service (audience foldbase, private_key_jwt)'])
+    const before = serviceTokenAsks.length
+    // bob charges through the key-pair pay; the payment is in the same organization's tenant
+    const made = await payKey('POST', '/payments', { token: P.bob.session, org: 'acme', body: charge('e2e-key-pair') })
+    expect(made.status).toBe(201)
+    expect(await payments(A.id)).toHaveLength(7)
+    expect((await payKey('GET', '/payments/e2e-key-pair', { token: P.bob.session, org: 'acme' })).body['payment']['id']).toBe(made.body['payment']['id'])
+    expect((await pay('GET', '/payments/e2e-key-pair', { token: P.bob.session, org: 'acme' })).body['payment']['id']).toBe(made.body['payment']['id'])
+    // stripe records a refund through it as itself
+    const svc = await auth('POST', '/service-token', { body: { client_id: 'stripe', client_secret: CLIENT_SECRETS.stripe } })
+    const stripePaid = await payKey('POST', '/payments', { token: svc.body['token'], org: A.id, body: charge('evt_e2e_key', { provider: 'stripe', status: 'succeeded', provider_ref: 'pi_key' }) })
+    expect(stripePaid.status).toBe(201)
+    expect((await payKey('PUT', `/payments/${stripePaid.body['payment']['id']}/refunds/stripe:re_key`, { token: svc.body['token'], org: A.id, body: { amount_cents: 100, currency: 'EUR', status: 'succeeded' } })).status).toBe(200)
+
+    const asks = serviceTokenAsks.slice(before).filter((a) => a['client_id'] === 'pay' && a['audience'] === 'foldbase')
+    expect(asks).toHaveLength(1) // asked once, then cached
+    expect(asks[0]).toMatchObject({ ...PAY_FB_ASK, client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer' })
+    expect(asks[0]!['client_secret']).toBeUndefined()
+    expect(JSON.stringify(serviceTokenAsks.slice(before))).not.toContain(CLIENT_SECRETS.pay)
+    expect(decode(asks[0]!['client_assertion'] as string)).toMatchObject({ iss: 'pay', sub: 'pay', aud: ISSUER })
+    expect(decode(await handlers().payKeyOrg.tokens!.for('foldbase')())).toMatchObject({ sub: 'pay', type: 'service', aud: 'foldbase', iss: ISSUER })
+  })
+})
+
+// ── 11 ────────────────────────────────────────────────────────────────────────
+
+describe('11. foldbase takes only a foldbase-audience token from auth', () => {
+  const asking = async (token: string) => new FoldBase({ baseUrl: fbBase, token, tenant: A.id }).withAuth({ uid: 'e2e', role: 'admin' }).query('payments', {}).then(() => 200, (e: { status?: number }) => e.status ?? 0)
+
+  it('a realm-audience token from the same auth, for the same client, is refused; so is an HS256 token; the foldbase one reads', async () => {
+    const realmToken = await handlers().payOrg.tokens!()
+    expect(decode(realmToken)).toMatchObject({ sub: 'pay', type: 'service', aud: AUDIENCE, iss: ISSUER })
+    expect(await asking(realmToken)).toBe(401)
+    expect(await asking(P.bob.session)).toBe(401)
+    expect(await asking(hs256({ sub: 'pay', type: 'service' }, 'any-secret-at-all-32-characters!!'))).toBe(401)
+    expect(await asking(await handlers().payOrg.tokens!.for('foldbase')())).toBe(200)
+    expect(fbLog()).not.toMatch(/JWT_SECRET \(deprecated\)/)
   })
 })

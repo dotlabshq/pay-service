@@ -7,10 +7,9 @@
 import { createHash } from 'node:crypto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { FoldBase } from '@baseworks/foldbase'
-import { signHs256Jwt } from '@baseworks/auth/jwt'
 import { addDays, todayUtc } from '@baseworks/core/document-date'
 import { PAY_ACTIONS } from '../lib/org.js'
-import { JWT_SECRET, bootTestFoldBase, fakeOrgService, makeServiceToken, makeTestApp, makeToken, newOrgId, type TestFoldBase } from './setup.js'
+import { realm, bootTestFoldBase, fakeOrgService, makeServiceToken, makeTestApp, makeToken, newOrgId, type TestFoldBase } from './setup.js'
 
 type App = Awaited<ReturnType<typeof makeTestApp>>
 type Ev = { type: string; actor?: string; version: number; payload: Record<string, any>; metadata?: { audit?: Record<string, unknown> } }
@@ -238,13 +237,13 @@ describe('who may record a refund', () => {
     expect(viewer.status).toBe(403)
     expect(await json(viewer)).toMatchObject({ error: 'forbidden', permission: 'payment.refund_record' })
     as('owner')
-    const readOnly = signHs256Jwt({ sub: 'u-ro', type: 'human', access: ['read'] }, JWT_SECRET, 3600)
+    const readOnly = realm.sign({ sub: 'u-ro', type: 'human', access: ['read'] }, 3600)
     expect(await json(await refund(p['id'], 'r-1', { amount_cents: 100 }, readOnly))).toMatchObject({ error: 'forbidden', permission: 'payment.refund_record' })
     expect(await refundEvents()).toEqual([])
   })
 
   it('payment.refund_record needs an admin: a member is refused', async () => {
-    expect(PAY_ACTIONS['payment.refund_record']).toEqual({ min_role: 'admin', access: 'write' })
+    expect(PAY_ACTIONS['payment.refund_record']).toEqual({ min_role: 'admin', access: 'write', services: ['stripe'] })
     const p = await charge()
     as('member')
     expect(await json(await refund(p['id'], 'manual:1', { amount_cents: 100 }, makeToken('u-member')))).toMatchObject({ error: 'forbidden', permission: 'payment.refund_record' })

@@ -1,6 +1,7 @@
 import type { MiddlewareHandler } from 'hono'
-import { signHs256Jwt } from '@baseworks/auth/jwt'
 import { credentialKey } from '@baseworks/auth/principal'
+import { serviceCallers, serviceNotAllowed } from '@baseworks/auth/service-callers'
+import { serviceIdentity, type ServiceTokens } from '@baseworks/auth/service-token'
 import { can, type PermissionSet } from '@baseworks/core/permissions'
 import { createOrgClient, permissionReader } from '@baseworks/org'
 
@@ -17,26 +18,47 @@ import { createOrgClient, permissionReader } from '@baseworks/org'
  * permissions, so a person is refused everything. Closed, not open.
  *
  *   ORG_SERVICE_URL                  org-service's own address (not a gateway's)
- *   AUTH_URL                         auth-service's API, for this service's own token
- *   PAY_SERVICE_CLIENT_ID      default `pay`: the name it registers as
- *   PAY_SERVICE_CLIENT_SECRET  its secret at auth-service (AUTH_SERVICE_CLIENTS)
+ *   AUTH_URL                         auth-service's API, for this service's own tokens
+ *   PAY_SERVICE_CLIENT_ID      default `pay`: the name it registers as, its client id at auth
+ *   SERVICE_PRIVATE_KEY        its key pair's private half (method B, ADR 0013 D4); with it the
+ *                              secret below is not used. Needs AUTH_ISSUER.
+ *   PAY_SERVICE_CLIENT_SECRET  its secret at auth-service (method A, AUTH_SERVICE_CLIENTS)
  *   PAY_PERMISSION_CACHE_SECONDS  how long an answer is kept; default 15
+ *
+ * A service calling as itself is checked against `PAY_ACTIONS[action].services`
+ * here, with no question to org-service (ADR 0013 D6); see `permit()`.
+ *
+ *   SERVICE_CALLERS            `<name>:<client id>,…` when a caller's client id in this realm is not its
+ *                              name (or `<name>-service`); shared name, the same value in every service
+ *   ENFORCE_SERVICE_ACTIONS    `1`: refuse a service call the manifest does not list (403). Unset (1.4.0's
+ *                              default): allow it and log `service_call_not_listed`
  */
 
 /** The app pay-service is, to org-service's decision point. */
 export const PAY_APP = 'pay'
 
-/** What each action asks for. Registered at boot; org-service decides with it. */
+/**
+ * What each action asks for. Registered at boot; org-service decides with it for
+ * people. `services` names who may call the action as themselves (ADR 0013 D6),
+ * and this service decides that locally (`permit()`); found in the callers' code
+ * on 2026-12-11:
+ *
+ * - stripe (stripe-service, `webhook.ts` and `lib/refunds.ts`): reads a payment
+ *   and the customer's payments, records a charge's outcome, links it to its
+ *   invoice, records the provider's refunds.
+ * - driptab (driptab's api, `app.ts`, the billing page and its refund check):
+ *   lists a customer's payments.
+ */
 export const PAY_ACTIONS = {
   // Listing and reading payments.
-  'payment.read': { min_role: 'viewer', access: 'read' },
+  'payment.read': { min_role: 'viewer', access: 'read', services: ['stripe', 'driptab'] },
   // Charging: records money collected. Idempotent by key, but it writes.
-  'payment.charge': { min_role: 'member', access: 'write' },
+  'payment.charge': { min_role: 'member', access: 'write', services: ['stripe'] },
   // Saying which invoice a payment settles, when it was recorded before the invoice was known. Once.
-  'payment.link_invoice': { min_role: 'member', access: 'write' },
-  // Recording a refund (1.3.0). Idempotent by refund id, but it writes. The provider's connector calls it as a service
-  // (not asked); a person needs this, as an admin, and records only `manual:` refunds on payments no provider collected.
-  'payment.refund_record': { min_role: 'admin', access: 'write' },
+  'payment.link_invoice': { min_role: 'member', access: 'write', services: ['stripe'] },
+  // Recording a refund (1.3.0). Idempotent by refund id, but it writes. The provider's connector calls it as itself;
+  // a person needs this, as an admin, and records only `manual:` refunds on payments no provider collected.
+  'payment.refund_record': { min_role: 'admin', access: 'write', services: ['stripe'] },
 } as const
 
 export type PayAction = keyof typeof PAY_ACTIONS
@@ -50,8 +72,10 @@ export interface OrgAccess {
   permissions(bearer: string, orgId: string, credential: string): Promise<PermissionSet>
   /** Tell org-service what the actions ask for. Throws when it is refused. */
   register(): Promise<void>
-  /** This service's own identity token, for the calls it makes as itself (registering with org and webhooks). */
+  /** This service's own realm token, for the calls it makes as itself (registering with org). null: no identity configured. */
   ownToken(): Promise<string | null>
+  /** Its one credential at auth (ADR 0013 D5), shared with the foldbase token source; null when none is configured. */
+  tokens: ServiceTokens | null
 }
 
 type Env = Record<string, string | undefined>
@@ -60,26 +84,12 @@ export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: t
   const ttl = Number(env['PAY_PERMISSION_CACHE_SECONDS'] ?? 15)
   const remembered = permissionReader({ ttl_seconds: Number.isFinite(ttl) ? ttl : 15 })
   const client = (token: string) => createOrgClient({ base_url: baseUrl, token, ...(fetchImpl ? { fetch: fetchImpl } : {}) })
-  const doFetch = (...a: Parameters<typeof fetch>) => (fetchImpl ?? globalThis.fetch)(...a)
+  // One credential, any audience: the realm token here, the foldbase one in index.ts.
+  const tokens = payIdentity(env, fetchImpl)
 
   /** This service's own identity, for the one call it makes as itself. */
   async function ownToken(): Promise<string | null> {
-    const id = env['PAY_SERVICE_CLIENT_ID'] ?? PAY_APP
-    const authUrl = (env['AUTH_URL'] ?? '').replace(/\/+$/, '')
-    const secret = env['PAY_SERVICE_CLIENT_SECRET']
-    if (authUrl && secret) {
-      const res = await doFetch(`${authUrl}/service-token`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ client_id: id, client_secret: secret, expires_in: 300 }),
-      })
-      const data = (await res.json().catch(() => ({}))) as { token?: string }
-      return res.status === 200 && data.token ? data.token : null
-    }
-    // A realm still on the shared secret signs for itself, as every service
-    // there does. It is the legacy path and proves nothing between services.
-    const shared = env['JWT_SECRET']
-    return shared ? signHs256Jwt({ sub: id, type: 'service' }, shared, 300) : null
+    return tokens ? tokens() : null
   }
 
   return {
@@ -97,20 +107,50 @@ export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: t
       } as never)
     },
     ownToken,
+    tokens,
   }
 }
+
+/**
+ * pay's identity at auth: `SERVICE_PRIVATE_KEY` (a key pair) when set, else
+ * `PAY_SERVICE_CLIENT_SECRET`; null with neither, or without `AUTH_URL`.
+ */
+export function payIdentity(env: Env = process.env, fetchImpl?: typeof fetch): ServiceTokens | null {
+  return serviceIdentity({
+    client_id: env['PAY_SERVICE_CLIENT_ID'] || PAY_APP,
+    client_secret: env['PAY_SERVICE_CLIENT_SECRET'],
+    env,
+    expires_in: 300,
+    ...(fetchImpl ? { fetch: fetchImpl } : {}),
+  })
+}
+
+/** Which services may call which action as themselves: `PAY_ACTIONS[…].services`, decided here. */
+export const payServiceCallers = (env: Env = process.env, log?: (line: string) => void) =>
+  serviceCallers({ service: PAY_APP, actions: PAY_ACTIONS, env, ...(log ? { log } : {}) })
 
 /**
  * The gate on one route: may this caller do `action` in the request's
  * organization? Runs after `requireAuth` and `requireOrg`.
  *
- * A service token is a plane caller acting as itself: `requireOrg` already let
- * it through without a membership, and there is no person to ask about. That
- * is unchanged here; which services may do what is not narrowed yet.
+ * A service token is a plane caller acting as itself: `requireOrg` let it
+ * through without a membership, and there is no person to ask org-service
+ * about. It may do `action` only if `PAY_ACTIONS[action].services` names it
+ * (ADR 0013 D6), checked here from the constant. In 1.4.0 a call the list does
+ * not name is still allowed and logged (`service_call_not_listed`);
+ * `ENFORCE_SERVICE_ACTIONS=1` refuses it with 403 `service_not_allowed`.
  */
-export function permit(org: OrgAccess, action: PayAction): MiddlewareHandler {
+export function permit(org: OrgAccess, action: PayAction, callers = payServiceCallers()): MiddlewareHandler {
   return async (c, next) => {
-    if (c.get('org_role') === 'service') return next()
+    if (c.get('org_role') === 'service') {
+      const decision = callers.check({
+        caller: (c.get('principal') as { id: string }).id,
+        action,
+        route: `${c.req.method} ${c.req.path}`,
+        org_id: c.get('org_id'),
+      })
+      return decision.allowed ? next() : c.json(serviceNotAllowed(action), 403)
+    }
     const auth = c.get('auth') as { principal: Parameters<typeof credentialKey>[0] }
     let set: PermissionSet
     try {

@@ -5,8 +5,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { FoldBase } from '@baseworks/foldbase'
-import { signHs256Jwt } from '@baseworks/auth/jwt'
-import { JWT_SECRET, bootTestFoldBase, fakeOrgService, makeServiceToken, makeTestApp, makeToken, newOrgId, type FakeOrgOptions, type TestFoldBase } from './setup.js'
+import { realm, bootTestFoldBase, fakeOrgService, makeServiceToken, makeTestApp, makeToken, newOrgId, type FakeOrgOptions, type TestFoldBase } from './setup.js'
 
 type App = Awaited<ReturnType<typeof makeTestApp>>
 type Ev = { type: string; actor?: string; payload: Record<string, any>; metadata?: { audit?: Record<string, unknown> } }
@@ -173,7 +172,7 @@ describe('PATCH /payments/:ref/invoice links once', () => {
 })
 
 describe('who may link', () => {
-  const sign = (c: Record<string, unknown>) => signHs256Jwt(c as never, JWT_SECRET, 3600)
+  const sign = (c: Record<string, unknown>) => realm.sign(c, 3600)
   const principals: Array<[string, string, boolean]> = [
     ['a person\'s read-only API token', sign({ sub: 'u-ada', type: 'human', kind: 'human', via: 'token', credential_id: 't1', access: ['read'] }), false],
     ['a read-only agent', sign({ sub: 'agt-1', type: 'assistant', kind: 'agent', via: 'token', on_behalf_of: 'user:u-ada', access: ['read'] }), false],

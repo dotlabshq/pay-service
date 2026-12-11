@@ -37,6 +37,12 @@ info:
     A credential limited to `read` can never charge. The bearer is a realm token
     or a `bwt_` API token, which is exchanged at auth-service.
 
+    **A service calling as itself** (`type: service`, 1.4.0) is not asked of
+    org-service: each action names the services that may call it (`services` in
+    the manifest: stripe for all four, driptab for `payment.read`). Unlisted calls
+    are allowed and logged in 1.4.0; with `ENFORCE_SERVICE_ACTIONS=1` they get
+    403 `forbidden` with `reason: service_not_allowed` and `permission`.
+
     **One business date.** Every payment has a `document_date` (`YYYY-MM-DD`,
     workspace ADR 0010): lists are filtered and ordered by it; `created_at` is
     audit and the order inside one day. A payment recorded before 1.2.0 reads as

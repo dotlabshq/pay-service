@@ -2,6 +2,11 @@
   "name": "@baseworks/pay",
   "version": "1.3.0",
   "description": "Payments capability: typed HTTP client, event catalog, projections, and CLI plugin for pay-service (idempotent charges against a pluggable provider). Contract-first, versioned with the service.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dotlabshq/pay-service.git",
+    "directory": "clients/ts"
+  },
   "type": "module",
   "publishConfig": {
     "access": "public"

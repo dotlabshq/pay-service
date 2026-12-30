@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.1
+
+- The image upgrades busybox (CVE-2026-124747 in the base image's 1.38.0-r9).
+- The node:22-alpine base image moves to digest `83d923b`.
+- `@hono/zod-validator` ^0.9.1 (from ^0.4.3).
+- No change to the service.
+
 ## 1.5.0
 
 Workspace ADR 0014 and Flect RFC-0023: inside a realm a service is reached by its name. A minor: a
